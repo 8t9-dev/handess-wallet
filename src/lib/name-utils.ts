@@ -295,6 +295,9 @@ export function getUrgentAction(phase: AuctionPhase, userBidData?: UserBidData |
   }
 
   if (phase === 'REDEEM') {
+    if (userBidData?.redeemed) {
+      return { type: 'none', label: 'Redeemed', urgency: 'low' };
+    }
     return { type: 'redeem', label: 'Redeem Funds', urgency: 'high' };
   }
 

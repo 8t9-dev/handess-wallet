@@ -117,7 +117,7 @@ declare module 'hs-client' {
     getReveals(name?: string): Promise<unknown[]>;
     getRevealsByName(name: string): Promise<unknown[]>;
     getAuctions(): Promise<unknown[]>;
-    getAuctionInfo(name: string): Promise<unknown>;
+    getAuctionByName(name: string): Promise<unknown>;
     getTX(hash: string): Promise<Transaction | null>;
     getHistory(): Promise<unknown[]>;
     createOpen(name: string): Promise<unknown>;

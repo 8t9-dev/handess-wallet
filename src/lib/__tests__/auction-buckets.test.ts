@@ -207,4 +207,134 @@ describe('bucketAuctions — bid-backed tabs remain phase-driven', () => {
     expect(result.reveal.map(a => a.name)).toEqual(['revealing']);
     expect(result.opened.map(a => a.name)).toEqual(['revealing']);
   });
+
+  it('buckets a registered winning bid (spent reveal output) into Won (settled) even without a justRegistered marker', () => {
+    const result = bucketAuctions(
+      [
+        auction({
+          name: 'registered-winner',
+          blockchainState: 'CLOSED',
+          userBidData: bid({ isWinner: true, revealed: true, redeemed: true }),
+        }),
+      ],
+      [],
+      [],
+      [],
+    );
+
+    expect(result.wonSettled.map(a => a.name)).toEqual(['registered-winner']);
+    expect(result.wonPending).toEqual([]);
+    expect(result.lostPending).toEqual([]);
+    expect(result.lostSettled).toEqual([]);
+  });
+
+  it('keeps a won-but-unregistered bid in Won (pending)', () => {
+    const result = bucketAuctions(
+      [
+        auction({
+          name: 'unregistered-winner',
+          blockchainState: 'CLOSED',
+          userBidData: bid({ isWinner: true, revealed: true, redeemed: false }),
+        }),
+      ],
+      [],
+      [],
+      [],
+    );
+
+    expect(result.wonPending.map(a => a.name)).toEqual(['unregistered-winner']);
+    expect(result.wonSettled).toEqual([]);
+    expect(result.lostPending).toEqual([]);
+  });
+
+  it('buckets a multi-bid name into Won (settled) and Lost (pending) independently', () => {
+    // snok: winning 22 HNS bid was registered (reveal output spent); losing
+    // 0.1 HNS bid still has an unspent reveal output.
+    const result = bucketAuctions(
+      [
+        auction({
+          name: 'snok',
+          blockchainState: 'REDEEM',
+          userBids: [
+            bid({ txid: 'loser', value: 100_000, isWinner: false, revealed: true, redeemed: false }),
+            bid({ txid: 'winner', value: 22_000_000, isWinner: true, revealed: true, redeemed: true }),
+          ],
+          // Legacy primary field points at the winning bid.
+          userBidData: bid({ txid: 'winner', value: 22_000_000, isWinner: true, revealed: true, redeemed: true }),
+        }),
+      ],
+      [],
+      [],
+      [],
+    );
+
+    expect(result.wonSettled.map(a => a.name)).toEqual(['snok']);
+    expect(result.wonPending).toEqual([]);
+    expect(result.lostPending.map(a => a.name)).toEqual(['snok']);
+    expect(result.lostSettled).toEqual([]);
+  });
+
+  it('buckets a multi-bid name with every bid settled into both settled tabs', () => {
+    const result = bucketAuctions(
+      [
+        auction({
+          name: 'snok',
+          blockchainState: 'CLOSED',
+          userBids: [
+            bid({ txid: 'loser', isWinner: false, revealed: true, redeemed: true }),
+            bid({ txid: 'winner', isWinner: true, revealed: true, redeemed: true }),
+          ],
+        }),
+      ],
+      [],
+      [],
+      [],
+    );
+
+    expect(result.wonSettled.map(a => a.name)).toEqual(['snok']);
+    expect(result.lostSettled.map(a => a.name)).toEqual(['snok']);
+    expect(result.wonPending).toEqual([]);
+    expect(result.lostPending).toEqual([]);
+  });
+
+  it('keeps an unredeemed losing bid on a name won by the wallet out of Won (pending) when the winning bid is settled', () => {
+    const result = bucketAuctions(
+      [
+        auction({
+          name: 'mixed',
+          blockchainState: 'CLOSED',
+          userBids: [
+            bid({ txid: 'loser', isWinner: false, revealed: true, redeemed: false }),
+            bid({ txid: 'winner', isWinner: true, revealed: true, redeemed: true }),
+          ],
+        }),
+      ],
+      [],
+      [],
+      [],
+    );
+
+    expect(result.wonSettled.map(a => a.name)).toEqual(['mixed']);
+    expect(result.lostPending.map(a => a.name)).toEqual(['mixed']);
+  });
+
+  it('does not bucket a revealed bid with unknown winner status into won or lost tabs', () => {
+    const result = bucketAuctions(
+      [
+        auction({
+          name: 'unknown',
+          blockchainState: 'CLOSED',
+          userBidData: bid({ isWinner: null, revealed: true, redeemed: false }),
+        }),
+      ],
+      [],
+      [],
+      [],
+    );
+
+    expect(result.wonPending).toEqual([]);
+    expect(result.wonSettled).toEqual([]);
+    expect(result.lostPending).toEqual([]);
+    expect(result.lostSettled).toEqual([]);
+  });
 });

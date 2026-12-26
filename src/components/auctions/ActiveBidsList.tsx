@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Clock, DollarSign, TrendingUp, Gavel } from 'lucide-react';
 import { toPunycode, toUnicode, dollaryDoosToHNS, blocksToTimeLeft } from '../../lib/name-utils';
+import { summarizeBids } from '../../lib/bid-state';
 import type { UnifiedHnsAuction } from '../../types/auction';
 import type { NetworkName } from '../../lib/constants';
 
@@ -77,19 +78,20 @@ export function ActiveBidsList({ auctions, network }: ActiveBidsListProps) {
           </thead>
           <tbody className="divide-y divide-gray-100 dark:divide-gray-700">
             {sorted.map(a => {
-              const userValue = a.userBidData?.value ?? 0;
-              const userLockup = a.userBidData?.lockup ?? 0;
+              const summary = summarizeBids(a);
+              const userValue = summary.value;
+              const userLockup = summary.lockup;
               // hsd hides unrevealed bid values on-chain (Vickrey privacy).
-              // If the local receipt is missing, fall back to the visible
-              // on-chain lockup as the strongest signal we can show.
+              // If no bid value is known, fall back to the visible on-chain
+              // lockup as the strongest signal we can show.
               const showAsLockup = userValue === 0 && userLockup > 0;
               const displayValue = showAsLockup ? userLockup : userValue;
               const blocks = a.blocksUntilNext;
               const urgent = blocks !== null && blocks > 0 && blocks <= 12;
               const isTransitioning = blocks === null;
-              // Show "Bid Now" only when the user is NOT the
-              // highest bidder — they need to outbid to stay in.
-              const needsToOutbid = a.highestBid > userValue;
+              // Show "Bid Now" only when the user's highest own bid is NOT
+              // the highest — they need to outbid to stay in.
+              const needsToOutbid = a.highestBid > summary.maxValue;
 
               return (
                 <tr
@@ -166,12 +168,12 @@ export function ActiveBidsList({ auctions, network }: ActiveBidsListProps) {
                     </div>
                   </td>
                   <td className="px-4 py-3 text-right">
-                    {a.userBidData?.bidHeight != null && a.userBidData.bidHeight > 0 ? (
+                    {summary.bidHeight != null && summary.bidHeight > 0 ? (
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-green-600 dark:text-green-400">
                         <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>
                         Confirmed
                       </span>
-                    ) : a.userBidData?.txid ? (
+                    ) : summary.txid ? (
                       <span className="inline-flex items-center gap-1 text-xs font-medium text-amber-600 dark:text-amber-400">
                         <svg className="w-3 h-3 animate-pulse" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
                         In Mempool
@@ -205,14 +207,15 @@ export function ActiveBidsList({ auctions, network }: ActiveBidsListProps) {
       {/* Mobile: stacked rows */}
       <ul className="md:hidden divide-y divide-gray-100 dark:divide-gray-700">
         {sorted.map(a => {
-          const userValue = a.userBidData?.value ?? 0;
-          const userLockup = a.userBidData?.lockup ?? 0;
+          const summary = summarizeBids(a);
+          const userValue = summary.value;
+          const userLockup = summary.lockup;
           const showAsLockup = userValue === 0 && userLockup > 0;
           const displayValue = showAsLockup ? userLockup : userValue;
           const blocks = a.blocksUntilNext;
           const urgent = blocks !== null && blocks > 0 && blocks <= 12;
           const isTransitioning = blocks === null;
-          const needsToOutbid = a.highestBid > userValue;
+          const needsToOutbid = a.highestBid > summary.maxValue;
 
           return (
             <li
@@ -297,9 +300,9 @@ export function ActiveBidsList({ auctions, network }: ActiveBidsListProps) {
                     <svg className="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg> Mempool
                   </div>
                   <div className="font-mono">
-                    {a.userBidData?.bidHeight != null && a.userBidData.bidHeight > 0 ? (
+                    {summary.bidHeight != null && summary.bidHeight > 0 ? (
                       <span className="text-green-600 dark:text-green-400">Confirmed</span>
-                    ) : a.userBidData?.txid ? (
+                    ) : summary.txid ? (
                       <span className="text-amber-600 dark:text-amber-400">In Mempool</span>
                     ) : (
                       <span className="text-gray-400">—</span>

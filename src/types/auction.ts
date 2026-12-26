@@ -78,13 +78,28 @@ export interface UnifiedHnsAuction {
   // -------------------------------------------------------
   // FROM: hsd Wallet API (/wallet/:id/bid/:name → getAuctionInfo)
   // -------------------------------------------------------
-  /** User's bid data for this auction (null if wallet has no bid) */
+  /**
+   * Primary own bid for this auction (kept for backward compatibility).
+   * When the wallet placed several bids on the same name, this is the
+   * winning bid if one exists, otherwise the highest bid. Prefer
+   * `userBids` when per-bid state matters.
+   */
   userBidData?: UserBidData;
+
+  /**
+   * Every own bid on this name, with authoritative per-bid state
+   * (revealed / settled). A single name can have a registered winning bid
+   * AND a still-redeemable losing bid (e.g. `snok`).
+   */
+  userBids?: UserBidData[];
 }
 
 export interface UserBidData {
   /** Transaction ID of the user's BID covenant */
   txid: string;
+
+  /** Output index of the user's BID covenant in `txid` */
+  outIndex?: number;
 
   /**
    * The TRUE bid amount in dollarydoos.
@@ -110,7 +125,10 @@ export interface UserBidData {
   /** Whether the user's revealed bid won the auction (null = not yet known) */
   isWinner: boolean | null;
 
-  /** Whether the user has redeemed their losing bid funds */
+  /**
+   * Whether this bid is fully settled: the reveal output has been spent
+   * (registered if the bid won, redeemed if the bid lost).
+   */
   redeemed: boolean;
 
   /** Blinding nonce hex (critical for reveal — stored in wallet DB) */
@@ -118,6 +136,11 @@ export interface UserBidData {
 
   /** Block height of the user's bid transaction. 0 or -1 = unconfirmed (mempool) */
   bidHeight?: number;
+
+  /** REVEAL transaction outpoint once this bid has been revealed */
+  revealTxHash?: string;
+  revealOutIndex?: number;
+  revealHeight?: number;
 }
 
 /**
@@ -173,15 +196,22 @@ export interface Auction {
 export interface Bid {
   name: string;
   nameHash: string;
+  /** True bid amount in dollarydoos (revealed value, or wallet-known value) */
   value: number;
   lockup: number;
   blind: string;
+  /** True only when a matching own REVEAL exists for this bid's prevout */
   revealed: boolean;
+  /** True when the matched reveal output has been spent (registered or redeemed) */
   redeemed: boolean;
   txHash: string;
   outIndex: number;
   height: number;
   own: boolean;
+  /** REVEAL transaction outpoint once this bid has been revealed */
+  revealTxHash?: string;
+  revealOutIndex?: number;
+  revealHeight?: number;
 }
 
 export interface Reveal {

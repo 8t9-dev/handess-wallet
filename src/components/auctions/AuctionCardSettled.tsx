@@ -6,6 +6,7 @@ import {
   dollaryDoosToHNS,
   isNearPhaseTransition,
 } from '../../lib/name-utils';
+import { getDisplayBid } from '../../lib/bid-state';
 import type { UnifiedHnsAuction, AuctionPhase } from '../../types/auction';
 import type { NetworkName } from '../../lib/constants';
 import { AuctionPhaseStepper } from './AuctionPhaseStepper';
@@ -33,7 +34,8 @@ interface AuctionCardSettledProps {
 }
 
 export function AuctionCardSettled({ auction, settled, network }: AuctionCardSettledProps) {
-  const { name, currentBlock, startHeight, highestBid, userBidData } = auction;
+  const { name, currentBlock, startHeight, highestBid } = auction;
+  const userBidData = getDisplayBid(auction, settled === 'registered' ? 'won' : 'lost') ?? auction.userBidData;
 
   const phase = useMemo<AuctionPhase>(
     () => computeAuctionPhase(startHeight, currentBlock, userBidData, network),

@@ -11,13 +11,22 @@ import type { Auction, Bid, OpenedName } from '../../src/types/auction';
 import type { WalletInfo, WalletBalance, Transaction, NameSignatureResult } from '../../src/types/wallet';
 import {
   extractRawCovenantName,
-  getCovenantNameHash,
   sanitizeCovenantName,
 } from '../../src/lib/covenant-utils';
 import { findOpenedName } from '../../src/lib/opened-names';
 import { NETWORKS } from '../../src/lib/constants';
 import { getAuctionSchedule } from '../../src/lib/auction-timing';
 import { applyTagsToRecords, extractDomainTags, sameTags } from '../../src/lib/domain-tags';
+
+/** Canonical "hash:index" key for an hsd outpoint object, or null. */
+function outpointKey(value: unknown): string | null {
+  if (!value || typeof value !== 'object') return null;
+  const rec = value as Record<string, unknown>;
+  const hash = typeof rec.hash === 'string' ? rec.hash : '';
+  const index = Number(rec.index);
+  if (!hash || !Number.isFinite(index) || index < 0) return null;
+  return `${hash}:${index}`;
+}
 
 export class WalletService {
   private connectionService: HSDConnectionService;
@@ -251,174 +260,210 @@ export class WalletService {
     return info as Domain;
   }
 
-  async getBids(name?: string): Promise<Bid[]> {
-    const { walletClient } = this.connectionService.getClients();
-
-    // Helper: extract revealed status from a bid object returned by hsd.
-    // hsd's wallet RPC (getbids) returns { ..., revealed: boolean } on every bid.
-    // The HTTP API methods may or may not include this field depending on version.
-    const getRevealed = (b: Record<string, unknown>): boolean => {
-      if (typeof b.revealed === 'boolean') return b.revealed;
-      if (typeof b.revealed === 'number') return b.revealed !== 0;
-      // HTTP API: cross-reference with reveals data (fetch once, reuse)
-      return false; // safe default — unrevealed until proven otherwise
-    };
-
-    const mapBid = (b: Record<string, unknown>): Bid => {
-      const prevout = (b.prevout as Record<string, unknown>) || {};
-      const revealed = getRevealed(b);
-      return {
-        name: (b.name as string) || '',
-        nameHash: (b.nameHash as string) || '',
-        value: revealed ? Number(b.value) : 0,
-        lockup: Number(b.lockup) || 0,
-        blind: (b.blind as string) || '',
-        revealed,
-        redeemed: b.redeemed != null && b.redeemed !== false && b.redeemed !== 0,
-        txHash: String(prevout.hash || b.hash || b.txHash || ''),
-        outIndex: Number(prevout.index ?? b.index ?? b.outIndex ?? 0),
-        height: (b.height as number) || 0,
-        own: (b.own as boolean) ?? true,
-      };
-    };
-
-    // Cross-reference helper: build a set of revealed nameHashes (and a
-    // ambiguous-name set) for a list of reveals. We prefer nameHash
-    // matching — name-based matching is only safe when the wallet has
-    // exactly one bid for that name (no prevout ambiguity).
-    const buildRevealMatchSets = (reveals: unknown[]) => {
-      const revealedHashes = new Set<string>();
-      const revealedNames = new Set<string>();
-      // Map nameHash/name to the revealed value (the true bid amount from the reveal covenant)
-      const revealedValues = new Map<string, number>();
-      for (const r of reveals as Record<string, unknown>[]) {
-        const h = r.nameHash as string | undefined;
-        if (h) {
-          revealedHashes.add(h);
-          const val = Number(r.value || 0);
-          if (val > 0) revealedValues.set(h, val);
-        }
-        const n = r.name as string | undefined;
-        if (n) {
-          revealedNames.add(n);
-          const val = Number(r.value || 0);
-          if (val > 0 && !revealedValues.has(n)) revealedValues.set(n, val);
-        }
-      }
-      return { revealedHashes, revealedNames, revealedValues };
-    };
-
-    const isBidRevealed = (
-      bid: Bid,
-      revealMatch: { revealedHashes: Set<string>; revealedNames: Set<string>; revealedValues: Map<string, number> },
-      bidsPerName: Map<string, number>,
-    ): boolean => {
-      if (bid.revealed) return true;
-      if (bid.nameHash && revealMatch.revealedHashes.has(bid.nameHash)) return true;
-      if (
-        revealMatch.revealedNames.has(bid.name) &&
-        (bidsPerName.get(bid.name) || 0) === 1
-      ) {
-        return true;
-      }
-      return false;
-    };
-
-    // Get the revealed value for a bid from the reveals data.
-    // Prefer nameHash lookup, fall back to name lookup.
-    const getRevealedValue = (
-      bid: Bid,
-      revealMatch: { revealedValues: Map<string, number> },
-    ): number => {
-      if (bid.nameHash && revealMatch.revealedValues.has(bid.nameHash)) {
-        return revealMatch.revealedValues.get(bid.nameHash)!;
-      }
-      if (revealMatch.revealedValues.has(bid.name)) {
-        return revealMatch.revealedValues.get(bid.name)!;
-      }
-      // Fallback: use the bid's own value if non-zero, otherwise lockup
-      return bid.value || bid.lockup || 0;
-    };
-
-    const bidsPerName = (bids: Bid[]) => {
-      const m = new Map<string, number>();
-      for (const b of bids) m.set(b.name, (m.get(b.name) || 0) + 1);
-      return m;
-    };
-
-    // Primary: raw RPC getbids — definitively returns revealed field on every bid.
+  /**
+   * Unspent wallet coin outpoints ("hash:index"), or null when the wallet's
+   * coin list cannot be fetched.
+   *
+   * hsd's txdb marks credits spent as soon as a spending transaction is
+   * added (including mempool transactions), and `GET /wallet/:id/coin`
+   * returns only unspent credits. That makes the coin set an authoritative,
+   * fast way to tell whether a REVEAL output has been consumed by REGISTER
+   * (the user won) or REDEEM (the user lost).
+   */
+  private async getUnspentCoinKeys(): Promise<Set<string> | null> {
     try {
-      const result = await walletClient.execute('getbids', name ? [name] : []);
-      const bids: Record<string, unknown>[] = Array.isArray(result) ? result as Record<string, unknown>[] : [];
-      if (bids.length > 0) {
-        const mapped = bids.map(mapBid);
-        // Cross-reference with getReveals HTTP API to catch cases where
-        // the RPC's revealed flag is stale (e.g., wallet DB out of sync).
-        // Match by nameHash when both sides provide it; fall back to
-        // name-based matching only when the wallet has a single bid for
-        // that name (no prevout ambiguity). Only overrides false → true.
-        try {
-          const reveals = await this.getReveals(name);
-          if (reveals && Array.isArray(reveals) && reveals.length > 0) {
-            const revealMatch = buildRevealMatchSets(reveals);
-            const perName = bidsPerName(mapped);
-            if (revealMatch.revealedHashes.size > 0 || revealMatch.revealedNames.size > 0) {
-              return mapped.map((b) =>
-                isBidRevealed(b, revealMatch, perName)
-                  ? { ...b, revealed: true, value: getRevealedValue(b, revealMatch) }
-                  : b
-              );
-            }
-          }
-        } catch { /* getReveals is best-effort */ }
-        return mapped;
+      const walletId = await this.getActiveWalletId();
+      if (!walletId) return null;
+      const { walletClient } = this.connectionService.getClients();
+      const coins = await walletClient.get(`/wallet/${encodeURIComponent(walletId)}/coin`);
+      if (!Array.isArray(coins)) return null;
+      const keys = new Set<string>();
+      for (const coin of coins as Array<Record<string, unknown>>) {
+        const key = outpointKey(coin);
+        if (key) keys.add(key);
       }
+      return keys;
+    } catch (err) {
+      console.warn('[WalletService] Could not read wallet coin set:', err);
+      return null;
+    }
+  }
+
+  /**
+   * Resolve whether each REVEAL output outpoint has been spent.
+   * Primary path: the wallet's unspent coin set. Fallback: node `gettxout`.
+   * Keys that could not be resolved are omitted from the map.
+   */
+  private async resolveRevealSpend(revealOutpoints: string[]): Promise<Map<string, boolean>> {
+    const result = new Map<string, boolean>();
+    const unique = [...new Set(revealOutpoints)];
+    if (unique.length === 0) return result;
+
+    const coinKeys = await this.getUnspentCoinKeys();
+    if (coinKeys) {
+      for (const key of unique) result.set(key, !coinKeys.has(key));
+      return result;
+    }
+
+    const { nodeClient } = this.connectionService.getClients();
+    const CONCURRENCY = 8;
+    for (let i = 0; i < unique.length; i += CONCURRENCY) {
+      await Promise.all(unique.slice(i, i + CONCURRENCY).map(async (key) => {
+        const sep = key.lastIndexOf(':');
+        const hash = key.slice(0, sep);
+        const index = Number(key.slice(sep + 1));
+        try {
+          const txo = await nodeClient.execute('gettxout', [hash, index]);
+          result.set(key, txo == null);
+        } catch {
+          // Leave unresolved — caller treats unknown as unspent.
+        }
+      }));
+    }
+    return result;
+  }
+
+  /**
+   * Own bids with authoritative per-bid reveal/settlement state.
+   *
+   * hsd's BlindBid/BidReveal records have no `revealed` or `redeemed`
+   * flag. The only trustworthy link between a bid and its reveal is the
+   * exact prevout pair:
+   *
+   *   bid.prevout  ==  reveal.bidPrevout   →  this bid was revealed
+   *   reveal.value                          →  the true bid amount
+   *   reveal.prevout spent?                 →  settled (registered or redeemed)
+   *
+   * Matching by name/nameHash is wrong for multi-bid names: it would mark
+   * every own bid on a name as revealed (and, previously, as still
+   * redeemable) even after the winner registered.
+   */
+  private async getOwnBidsWithState(name?: string): Promise<Bid[]> {
+    const { walletClient } = this.connectionService.getClients();
+    let rawBids: Record<string, unknown>[] | null = null;
+    let rawReveals: Record<string, unknown>[] = [];
+
+    // Primary: JSON-RPC. `own=true` restricts to the wallet's own bids;
+    // without a name hsd forces own=true anyway.
+    try {
+      const [bidResult, revealResult] = await Promise.all([
+        walletClient.execute('getbids', name ? [name, true] : []),
+        walletClient.execute('getreveals', name ? [name, true] : []).catch(() => []),
+      ]);
+      if (Array.isArray(bidResult)) rawBids = bidResult as Record<string, unknown>[];
+      if (Array.isArray(revealResult)) rawReveals = revealResult as Record<string, unknown>[];
     } catch (err) {
       console.warn('[WalletService] getbids RPC failed, trying HTTP API:', err);
     }
 
-    // Fallback: HTTP API (getBids / getBidsByName) — may or may not have revealed.
-    try {
-      const bids: unknown = name
-        ? await walletClient.getBidsByName(name)
-        : await walletClient.getBids();
-      const bidArr: Record<string, unknown>[] = Array.isArray(bids) ? bids as Record<string, unknown>[] : [];
-      if (bidArr.length > 0) {
-        // Check if HTTP API returned revealed field
-        const allHaveRevealed = bidArr.every(
-          b => typeof b.revealed === 'boolean' || typeof b.revealed === 'number'
-        );
-        if (allHaveRevealed) return bidArr.map(mapBid);
-        // If HTTP API is missing revealed, cross-reference with getReveals
-        // using the same nameHash-first strategy as the RPC path.
-        return this.getReveals(name).then(reveals => {
-          const mapped = bidArr.map(mapBid);
-          if (!reveals || !Array.isArray(reveals) || reveals.length === 0) {
-            return mapped;
+    // Fallback: wallet HTTP API scoped to the active wallet.
+    if (!rawBids) {
+      try {
+        const walletId = await this.getActiveWalletId();
+        if (walletId) {
+          const base = `/wallet/${encodeURIComponent(walletId)}`;
+          const bidResult = await walletClient.get(
+            name ? `${base}/bid/${encodeURIComponent(name)}` : `${base}/bid`,
+            { own: true },
+          );
+          if (Array.isArray(bidResult)) rawBids = bidResult as Record<string, unknown>[];
+          if (rawReveals.length === 0) {
+            const revealResult = await walletClient.get(
+              name ? `${base}/reveal/${encodeURIComponent(name)}` : `${base}/reveal`,
+              { own: true },
+            ).catch(() => []);
+            if (Array.isArray(revealResult)) rawReveals = revealResult as Record<string, unknown>[];
           }
-          const revealMatch = buildRevealMatchSets(reveals);
-          const perName = bidsPerName(mapped);
-          return mapped.map((b) => {
-            if (isBidRevealed(b, revealMatch, perName)) {
-              return { ...b, revealed: true, value: b.lockup || b.value };
-            }
-            return b;
-          });
-        }).catch(() => bidArr.map(mapBid));
+        }
+      } catch (err) {
+        console.warn('[WalletService] getBids HTTP API failed:', err);
       }
-    } catch (err) {
-      console.warn('[WalletService] getBids HTTP API failed:', err);
     }
 
-    return [];
+    if (!rawBids) return [];
+
+    const ownBids = rawBids.filter(b => b.own !== false);
+
+    // Index own reveals by the bid prevout they spend.
+    const revealByBidPrevout = new Map<string, Record<string, unknown>>();
+    for (const r of rawReveals) {
+      if (r.own === false) continue;
+      const key = outpointKey(r.bidPrevout);
+      if (key) revealByBidPrevout.set(key, r);
+    }
+
+    const matched = ownBids.map((bid) => {
+      const bidKey = outpointKey(bid.prevout);
+      const reveal = bidKey ? revealByBidPrevout.get(bidKey) : undefined;
+      const revealKey = reveal ? outpointKey(reveal.prevout) : null;
+      return { bid, reveal, revealKey };
+    });
+
+    const spendByRevealKey = await this.resolveRevealSpend(
+      matched.map(m => m.revealKey).filter((k): k is string => !!k),
+    );
+
+    return matched.map(({ bid, reveal, revealKey }) => {
+      const prevout = (bid.prevout as Record<string, unknown>) || {};
+      const revealed = !!reveal;
+      const revealValue = reveal ? Number(reveal.value) : NaN;
+      const bidValue = Number(bid.value);
+      const value = revealed && Number.isFinite(revealValue) && revealValue > 0
+        ? revealValue
+        : (!revealed && Number.isFinite(bidValue) && bidValue > 0 ? bidValue : 0);
+      // Unknown spend status (coin set + gettxout both unavailable) is
+      // treated as unspent: the wallet has not confirmed the spend.
+      const redeemed = revealed && revealKey != null && spendByRevealKey.get(revealKey) === true;
+      const revealPrevout = reveal ? ((reveal.prevout as Record<string, unknown>) || {}) : null;
+
+      return {
+        name: String(bid.name || reveal?.name || ''),
+        nameHash: String(bid.nameHash || reveal?.nameHash || ''),
+        value,
+        lockup: Number(bid.lockup) || 0,
+        blind: String(bid.blind || ''),
+        revealed,
+        redeemed,
+        txHash: String(prevout.hash || ''),
+        outIndex: Number(prevout.index ?? 0),
+        height: Number(bid.height) || 0,
+        own: bid.own !== false,
+        ...(reveal && revealPrevout ? {
+          revealTxHash: String(revealPrevout.hash || ''),
+          revealOutIndex: Number(revealPrevout.index ?? 0),
+          revealHeight: Number(reveal.height) || 0,
+        } : {}),
+      };
+    });
+  }
+
+  async getBids(name?: string): Promise<Bid[]> {
+    return await this.getOwnBidsWithState(name);
   }
 
   async getReveals(name?: string): Promise<unknown[]> {
     const { walletClient } = this.connectionService.getClients();
-    return name
-      ? await walletClient.getRevealsByName(name)
-      : await walletClient.getReveals();
+    try {
+      const result = await walletClient.execute('getreveals', name ? [name, true] : []);
+      if (Array.isArray(result)) return result;
+    } catch (err) {
+      console.warn('[WalletService] getreveals RPC failed, trying HTTP API:', err);
+    }
+    try {
+      const walletId = await this.getActiveWalletId();
+      if (!walletId) return [];
+      const base = `/wallet/${encodeURIComponent(walletId)}`;
+      const result = await walletClient.get(
+        name ? `${base}/reveal/${encodeURIComponent(name)}` : `${base}/reveal`,
+        { own: true },
+      );
+      return Array.isArray(result) ? result : [];
+    } catch (err) {
+      console.warn('[WalletService] getReveals HTTP API failed:', err);
+      return [];
+    }
   }
+
 
   async getAuctions(): Promise<Auction[]> {
     const { walletClient, nodeClient } = this.connectionService.getClients();
@@ -545,8 +590,107 @@ export class WalletService {
 
   async getAuctionInfo(name: string): Promise<Auction | null> {
     const { walletClient } = this.connectionService.getClients();
-    const info = await walletClient.getAuctionInfo(name);
-    return info as Auction | null;
+    // hs-client exposes this as `getAuctionByName`, backed by
+    // GET /wallet/:id/auction/:name. Scope the request to the active wallet
+    // explicitly because auto-detected connections do not always carry a
+    // walletID on the client.
+    let raw: unknown = null;
+    try {
+      const walletId = await this.getActiveWalletId();
+      if (walletId) {
+        raw = await walletClient.get(
+          `/wallet/${encodeURIComponent(walletId)}/auction/${encodeURIComponent(name)}`,
+        );
+      } else {
+        const legacy = walletClient as unknown as {
+          getAuctionByName?: (auctionName: string) => Promise<unknown>;
+        };
+        raw = legacy.getAuctionByName ? await legacy.getAuctionByName(name) : null;
+      }
+    } catch {
+      return null;
+    }
+    if (!raw || typeof raw !== 'object') return null;
+
+    const info = raw as Record<string, unknown>;
+    const rawBids = Array.isArray(info.bids) ? info.bids as Record<string, unknown>[] : [];
+    const rawReveals = Array.isArray(info.reveals) ? info.reveals as Record<string, unknown>[] : [];
+
+    // Link every bid to its reveal via the exact prevout pair, then resolve
+    // spend status of own reveal outputs so each bid knows whether it is
+    // still actionable (pending registration / redemption) or settled.
+    const revealByBidPrevout = new Map<string, Record<string, unknown>>();
+    for (const r of rawReveals) {
+      const key = outpointKey(r.bidPrevout);
+      if (key) revealByBidPrevout.set(key, r);
+    }
+    const spendByRevealKey = await this.resolveRevealSpend(
+      rawReveals
+        .filter(r => r.own !== false)
+        .map(r => outpointKey(r.prevout))
+        .filter((k): k is string => !!k),
+    );
+
+    const bids: Bid[] = rawBids.map((bid) => {
+      const prevout = (bid.prevout as Record<string, unknown>) || {};
+      const key = outpointKey(prevout);
+      const reveal = key ? revealByBidPrevout.get(key) : undefined;
+      const revealed = !!reveal;
+      const revealValue = reveal ? Number(reveal.value) : NaN;
+      const bidValue = Number(bid.value);
+      const value = revealed && Number.isFinite(revealValue) && revealValue > 0
+        ? revealValue
+        : (Number.isFinite(bidValue) && bidValue > 0 ? bidValue : 0);
+      const own = bid.own === true;
+      const revealPrevout = reveal ? outpointKey(reveal.prevout) : null;
+      const settled = own && revealed && revealPrevout != null
+        && spendByRevealKey.get(revealPrevout) === true;
+      const revealOut = reveal ? ((reveal.prevout as Record<string, unknown>) || {}) : null;
+
+      return {
+        name: String(bid.name || info.name || name),
+        nameHash: String(bid.nameHash || info.nameHash || ''),
+        value,
+        lockup: Number(bid.lockup) || 0,
+        blind: String(bid.blind || ''),
+        revealed,
+        redeemed: settled,
+        txHash: String(prevout.hash || ''),
+        outIndex: Number(prevout.index ?? 0),
+        height: Number(bid.height) || 0,
+        own,
+        ...(reveal && revealOut ? {
+          revealTxHash: String(revealOut.hash || ''),
+          revealOutIndex: Number(revealOut.index ?? 0),
+          revealHeight: Number(reveal.height) || 0,
+        } : {}),
+      };
+    });
+
+    const reveals = rawReveals.map((r) => {
+      const prevout = (r.prevout as Record<string, unknown>) || {};
+      return {
+        name: String(r.name || info.name || name),
+        value: Number(r.value) || 0,
+        height: Number(r.height) || 0,
+        txHash: String(prevout.hash || ''),
+        outIndex: Number(prevout.index ?? 0),
+        own: r.own === true,
+      };
+    });
+
+    const state = String(info.state || '');
+    const highest = Number(info.highest) || 0;
+    const ownWinningBid = highest > 0
+      && bids.some(b => b.own && b.revealed && b.value >= highest);
+    const isWinner = state === 'CLOSED' || state === 'TRANSFER' ? ownWinningBid : null;
+
+    return {
+      ...(info as unknown as Auction),
+      bids,
+      reveals,
+      isWinner,
+    };
   }
 
   /**
@@ -663,8 +807,17 @@ export class WalletService {
       lockup,
     };
     try {
-      const bids = await this.getBids(name);
-      const ourBid = bids.find(b => b.name === name && b.own);
+      // getBids(name) returns own bids only. Multiple bids on the same name
+      // are common, so match the bid we just sent by its tx hash first, then
+      // by exact value/lockup, and only then fall back to the newest bid.
+      const resultRecord = result as unknown as Record<string, unknown>;
+      const txHash = String(resultRecord.hash || resultRecord.txid || '');
+      const bids = (await this.getBids(name)).filter(b => b.name === name && b.own);
+      const expectedValue = Math.round(bid * 1_000_000);
+      const expectedLockup = Math.round(lockup * 1_000_000);
+      const ourBid = (txHash ? bids.find(b => b.txHash === txHash) : undefined)
+        || bids.find(b => b.value === expectedValue && b.lockup === expectedLockup)
+        || bids[bids.length - 1];
       if (ourBid && ourBid.blind) {
         _receipt.nonce = ourBid.blind;
       }
@@ -1173,6 +1326,32 @@ export class WalletService {
       9: 'transfer', 10: 'finalize', 11: 'revoke',
     };
 
+    // Covenant JSON arrives with a string `action` from the node endpoints,
+    // but older code paths exposed only the numeric `type`. Normalise both.
+    const covenantAction = (covenant: Record<string, unknown> | undefined): string => {
+      if (!covenant) return '';
+      if (typeof covenant.action === 'string') return covenant.action.toUpperCase();
+      if (typeof covenant.type === 'number' && COVENANT_NAMES[covenant.type]) {
+        return COVENANT_NAMES[covenant.type].toUpperCase();
+      }
+      if (typeof covenant.action === 'number' && COVENANT_NAMES[covenant.action]) {
+        return COVENANT_NAMES[covenant.action].toUpperCase();
+      }
+      return '';
+    };
+
+    const covenantItems = (covenant: Record<string, unknown> | undefined): string[] => {
+      const items = covenant?.items;
+      return Array.isArray(items) ? items.map((item) => String(item)) : [];
+    };
+
+    // Every covenant stores the name hash at items[0], including the actions
+    // that also embed the raw name at items[2].
+    const covenantNameHash = (items: string[]): string => {
+      const hash = String(items[0] || '').toLowerCase();
+      return /^[0-9a-f]{64}$/.test(hash) ? hash : '';
+    };
+
     const results: Transaction[] = [];
 
     // Process in batches of 10 to avoid overwhelming the node
@@ -1305,6 +1484,7 @@ export class WalletService {
           const covenantOutputs: Array<{
             action: string;
             name: string;
+            nameHash: string;
             index: number;
             value: number;
           }> = [];
@@ -1315,41 +1495,31 @@ export class WalletService {
             if (!cov) continue;
 
             // Resolve action to string, handling both numeric and string forms
-            let actionStr: string;
-            if (typeof cov.action === 'string') {
-              actionStr = cov.action;
-            } else if (typeof cov.type === 'number' && COVENANT_NAMES[cov.type]) {
-              actionStr = COVENANT_NAMES[cov.type].toUpperCase();
-            } else if (typeof cov.action === 'number' && COVENANT_NAMES[cov.action]) {
-              actionStr = COVENANT_NAMES[cov.action].toUpperCase();
-            } else {
-              actionStr = '';
-            }
+            const actionStr = covenantAction(cov);
             if (!actionStr || actionStr === 'NONE') continue;
 
-            const items = (cov.items as string[]) || [];
+            const items = covenantItems(cov);
+            const nameHash = covenantNameHash(items);
             let name = extractRawCovenantName(actionStr, items) || '';
 
-            if (!name) {
-              const nameHash = getCovenantNameHash(actionStr, items);
-              if (nameHash) {
-                if (nameHashCache.has(nameHash)) {
-                  name = nameHashCache.get(nameHash)!;
-                } else {
-                  try {
-                    const resolvedName = await nodeClient.execute('getnamebyhash', [nameHash]);
-                    if (resolvedName && typeof resolvedName === 'string') {
-                      name = sanitizeCovenantName(resolvedName);
-                      if (name) nameHashCache.set(nameHash, name);
-                    }
-                  } catch { /* ignore — name may be pruned */ }
-                }
+            if (!name && nameHash) {
+              if (nameHashCache.has(nameHash)) {
+                name = nameHashCache.get(nameHash)!;
+              } else {
+                try {
+                  const resolvedName = await nodeClient.execute('getnamebyhash', [nameHash]);
+                  if (resolvedName && typeof resolvedName === 'string') {
+                    name = sanitizeCovenantName(resolvedName);
+                    if (name) nameHashCache.set(nameHash, name);
+                  }
+                } catch { /* ignore — name may be pruned */ }
               }
             }
 
             covenantOutputs.push({
               action: actionStr.toLowerCase(),
               name,
+              nameHash,
               index: outputIndex,
               value: Number(output.value || 0),
             });
@@ -1371,6 +1541,95 @@ export class WalletService {
             return walletAddresses.has(String(coin.address || ''));
           });
 
+          // --- Per-name covenant cash flow ---
+          // Covenant transactions move value that the wallet already owned:
+          //   BID:      -lockup
+          //   REVEAL:   blind returned   = BID inputs - REVEAL outputs
+          //   REGISTER: excess returned  = REVEAL inputs - REGISTER outputs
+          //   REDEEM:   refunded bid     = spent BID/REVEAL coin
+          // Summing only the covenant output values made every step look like
+          // another debit (an orbis auction looked like -900 HNS instead of
+          // -100.1 HNS). Batched transactions carry several names, so every
+          // sum is scoped to the covenant name hash.
+          const covenantInputs: Array<{
+            action: string;
+            nameHash: string;
+            value: number;
+          }> = [];
+          for (const input of vin) {
+            const coin = input.coin as Record<string, unknown> | undefined;
+            const cov = (coin?.covenant ?? input.covenant) as Record<string, unknown> | undefined;
+            const actionStr = covenantAction(cov);
+            if (!actionStr || actionStr === 'NONE') continue;
+            covenantInputs.push({
+              action: actionStr.toLowerCase(),
+              nameHash: covenantNameHash(covenantItems(cov)),
+              value: Number(coin?.value ?? input.value ?? 0),
+            });
+          }
+
+          const sumCovenantOutputs = (action: string, nameHash: string): number => {
+            let total = 0;
+            for (const output of covenantOutputs) {
+              if (output.action !== action) continue;
+              if (nameHash && output.nameHash !== nameHash) continue;
+              total += output.value;
+            }
+            return total;
+          };
+
+          const sumCovenantInputs = (actions: string[], nameHash: string): number => {
+            let total = 0;
+            for (const input of covenantInputs) {
+              if (!actions.includes(input.action)) continue;
+              if (nameHash && input.nameHash !== nameHash) continue;
+              total += input.value;
+            }
+            return total;
+          };
+
+          /**
+           * Cash flow for this wallet, excluding the transaction fee (the fee
+           * is displayed separately, matching normal sends). Returns null when
+           * the node did not expose the spent coin covenants.
+           */
+          const covenantAmount = (action: string, nameHash: string): number | null => {
+            switch (action) {
+              case 'bid': {
+                const lockup = sumCovenantOutputs('bid', nameHash);
+                return lockup > 0 ? -lockup : null;
+              }
+              case 'reveal': {
+                const spent = sumCovenantInputs(['bid'], nameHash);
+                return spent > 0 ? spent - sumCovenantOutputs('reveal', nameHash) : null;
+              }
+              case 'register': {
+                const spent = sumCovenantInputs(['reveal'], nameHash);
+                return spent > 0 ? spent - sumCovenantOutputs('register', nameHash) : null;
+              }
+              case 'redeem': {
+                const spent = sumCovenantInputs(['bid', 'reveal'], nameHash);
+                if (spent > 0) return spent;
+                const refunded = sumCovenantOutputs('redeem', nameHash);
+                return refunded > 0 ? refunded : null;
+              }
+              default:
+                return null;
+            }
+          };
+
+          // Older/pruned nodes omit input coin details. Keep the previous
+          // output-only estimate as a fallback, but never fold in the fee.
+          const legacyCovenantAmount = (action: string, nameHash: string): number => {
+            switch (action) {
+              case 'bid': return -sumCovenantOutputs('bid', nameHash);
+              case 'reveal': return -sumCovenantOutputs('reveal', nameHash);
+              case 'register': return -sumCovenantOutputs('register', nameHash);
+              case 'redeem': return sumCovenantOutputs('redeem', nameHash);
+              default: return 0;
+            }
+          };
+
           // --- Classification ---
           // For covenant TXs the wallet normally initiates → send. An
           // incoming TRANSFER is the exception: the sender pays the fee and
@@ -1386,70 +1645,19 @@ export class WalletService {
             amount = category === 'send' ? -sentValue : receivedValue;
           }
 
-          // --- Fix amount for covenant transactions ---
-          // Covenant outputs carry the locked value in their output.value field.
-          // For BID: the output value IS the lockup amount (in dollarydoos).
-          // For REVEAL: the output value is the true bid (returned to winner).
-          // For REDEEM: the output value is the refunded blind amount.
-          // For OPEN/UPDATE/RENEW/etc.: typically just the fee.
+          // --- Covenant amounts (fee excluded) ---
           if (hasCovenantOutput && walletSpent) {
-            if (category === 'bid') {
-              // BID lockup = sum of all BID covenant output values
-              let lockupAmount = 0;
-              for (const output of vout) {
-                const cov = output.covenant as Record<string, unknown> | undefined;
-                if (!cov) continue;
-                const actionStr = typeof cov.action === 'string' ? cov.action : '';
-                const actionType = typeof cov.type === 'number' ? cov.type : -1;
-                if (actionStr === 'BID' || actionType === 3) {
-                  lockupAmount += Number(output.value || 0);
-                }
-              }
-              amount = -(lockupAmount + fee);
-            } else if (category === 'reveal') {
-              // REVEAL: the bid value is returned minus the fee
-              let revealValue = 0;
-              for (const output of vout) {
-                const cov = output.covenant as Record<string, unknown> | undefined;
-                if (!cov) continue;
-                const actionStr = typeof cov.action === 'string' ? cov.action : '';
-                const actionType = typeof cov.type === 'number' ? cov.type : -1;
-                if (actionStr === 'REVEAL' || actionType === 4) {
-                  revealValue += Number(output.value || 0);
-                }
-              }
-              amount = -(revealValue + fee);
-            } else if (category === 'redeem') {
-              // REDEEM: getting funds back (positive net effect)
-              let redeemValue = 0;
-              for (const output of vout) {
-                const cov = output.covenant as Record<string, unknown> | undefined;
-                if (!cov) continue;
-                const actionStr = typeof cov.action === 'string' ? cov.action : '';
-                const actionType = typeof cov.type === 'number' ? cov.type : -1;
-                if (actionStr === 'REDEEM' || actionType === 5) {
-                  redeemValue += Number(output.value || 0);
-                }
-              }
-              // Redeem returns funds to the user (positive), minus fee
-              amount = redeemValue - fee;
-            } else if (category === 'register') {
-              // REGISTER: the winning bid amount is burned (paid to name)
-              let registerValue = 0;
-              for (const output of vout) {
-                const cov = output.covenant as Record<string, unknown> | undefined;
-                if (!cov) continue;
-                const actionStr = typeof cov.action === 'string' ? cov.action : '';
-                const actionType = typeof cov.type === 'number' ? cov.type : -1;
-                if (actionStr === 'REGISTER' || actionType === 6) {
-                  registerValue += Number(output.value || 0);
-                }
-              }
-              amount = -(registerValue + fee);
-            } else {
-              amount = -fee;
+            const primaryAmount = covenantAmount(category, primaryCovenant!.nameHash);
+            if (primaryAmount !== null) {
+              amount = primaryAmount;
+            } else if (['bid', 'reveal', 'redeem', 'register'].includes(category)) {
+              amount = legacyCovenantAmount(category, primaryCovenant!.nameHash);
             }
+            // OPEN/UPDATE/RENEW/FINALIZE/etc. keep the base amount (normally
+            // zero); the fee column already accounts for the fee.
           }
+          // Normalise negative zero (from `-sentValue`) for display and tests.
+          if (amount === 0) amount = 0;
 
           // --- Determine sender address from inputs ---
           let senderAddress = '';
@@ -1502,6 +1710,7 @@ export class WalletService {
           const uniqueCovenants: Array<{
             action: string;
             name: string;
+            nameHash: string;
             index: number;
             value: number;
           }> = [];
@@ -1514,21 +1723,41 @@ export class WalletService {
           }
 
           if (uniqueCovenants.length > 1) {
-            return uniqueCovenants.map((covenant, rowIndex) => ({
-              ...baseRow,
-              rowId: `${hash}:${covenant.index}`,
-              // A batch is one on-chain transaction with one fee. Show it on
-              // the first row only so it is never multiplied by row count.
-              fee: rowIndex === 0 ? displayFee : 0,
-              // Keep the transaction's net amount on the first row. Incoming
-              // covenant rows instead show the value they received.
-              amount: walletSpent
-                ? (rowIndex === 0 ? amount : 0)
-                : covenant.value,
-              category: covenant.action,
-              name: covenant.name || undefined,
-              event: eventFor(covenant.action, covenant.name),
-            } as unknown as Transaction));
+            return uniqueCovenants.map((covenant, rowIndex) => {
+              // Each name carries its own cash flow. Incoming rows instead
+              // show the value they received. If the node did not expose the
+              // spent coin covenants (pruned/older tx), fall back to the
+              // legacy output-only amount scoped to this name.
+              const perNameAmount = covenant.nameHash
+                ? covenantAmount(covenant.action, covenant.nameHash)
+                : null;
+              const isAuction = ['bid', 'reveal', 'redeem', 'register'].includes(covenant.action);
+              let rowAmount: number;
+              if (!walletSpent) {
+                rowAmount = covenant.value;
+              } else if (perNameAmount !== null) {
+                rowAmount = perNameAmount;
+              } else if (isAuction && covenant.nameHash) {
+                rowAmount = legacyCovenantAmount(covenant.action, covenant.nameHash);
+              } else if (rowIndex === 0) {
+                rowAmount = amount;
+              } else {
+                rowAmount = 0;
+              }
+              if (rowAmount === 0) rowAmount = 0;
+
+              return {
+                ...baseRow,
+                rowId: `${hash}:${covenant.index}`,
+                // A batch is one on-chain transaction with one fee. Show it on
+                // the first row only so it is never multiplied by row count.
+                fee: rowIndex === 0 ? displayFee : 0,
+                amount: rowAmount,
+                category: covenant.action,
+                name: covenant.name || undefined,
+                event: eventFor(covenant.action, covenant.name),
+              } as unknown as Transaction;
+            });
           }
 
           return [{

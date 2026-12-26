@@ -131,8 +131,11 @@ export function AuctionCard({
   // ----------------------------------------------------------
   // Phase-specific labels
   // ----------------------------------------------------------
+  const isRedeemed = userBidData?.redeemed === true && userBidData?.isWinner !== true;
+  const isRegistered = userBidData?.redeemed === true && userBidData?.isWinner === true;
   let statusLabel = getPhaseLabel(phase);
-  if (phase === 'REDEEM') statusLabel = 'Funds to Redeem';
+  if (phase === 'REDEEM') statusLabel = isRedeemed ? 'Funds Redeemed' : 'Funds to Redeem';
+  if (phase === 'CLOSED' && isRegistered) statusLabel = 'Registered';
   if (phase === 'REVEAL' && userBidData?.revealed) statusLabel = 'Revealed';
   if (phase === 'REVEAL' && !userBidData?.revealed && userBidData) statusLabel = 'REVEAL NOW';
 
@@ -260,10 +263,16 @@ export function AuctionCard({
               Bid revealed
             </div>
           )}
-          {userBidData.redeemed && (
+          {isRedeemed && (
             <div className="flex items-center gap-1.5 mt-1 text-xs text-gray-500">
               <Check className="w-3 h-3" />
               Funds redeemed
+            </div>
+          )}
+          {isRegistered && (
+            <div className="flex items-center gap-1.5 mt-1 text-xs text-gray-500">
+              <Check className="w-3 h-3" />
+              Name registered
             </div>
           )}
         </div>
@@ -361,7 +370,13 @@ export function AuctionCard({
       )}
 
       {/* REDEEM: Reclaim losing bid funds */}
-      {phase === 'REDEEM' && (
+      {phase === 'REDEEM' && isRedeemed && (
+        <div className="flex items-center gap-2 text-sm text-gray-500 dark:text-gray-400">
+          <Check className="w-4 h-4" />
+          Funds redeemed
+        </div>
+      )}
+      {phase === 'REDEEM' && !isRedeemed && (
         <div className="space-y-2">
           <div className="flex items-start gap-2 p-3 bg-red-50 dark:bg-red-900/20 rounded-lg border border-red-200 dark:border-red-800">
             <DollarSign className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
@@ -383,8 +398,14 @@ export function AuctionCard({
         </div>
       )}
 
-      {/* CLOSED + Won: Register the name */}
-      {phase === 'CLOSED' && userBidData?.isWinner === true && (
+      {/* CLOSED + Won: Register the name (settled wins show a status note) */}
+      {phase === 'CLOSED' && userBidData?.isWinner === true && isRegistered && (
+        <div className="flex items-center gap-2 text-sm text-green-600 dark:text-green-400">
+          <Check className="w-4 h-4" />
+          Name registered
+        </div>
+      )}
+      {phase === 'CLOSED' && userBidData?.isWinner === true && !isRegistered && (
         <div className="space-y-3 border-t border-gray-100 dark:border-gray-700 pt-3">
           <div>
             <label className="block text-xs font-medium text-gray-500 mb-1">

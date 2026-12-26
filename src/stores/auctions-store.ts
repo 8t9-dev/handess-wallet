@@ -95,7 +95,12 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
       const bids = await window.api.wallet.getBids();
       const bidList = bids as Bid[];
       set({ bids: bidList });
-      const confirmed = (name: string) => bidList.some(b => b.name === name && b.revealed);
+      // A name is only fully revealed once EVERY own bid on it has a
+      // matching reveal (per-bid authoritative flag).
+      const confirmed = (name: string) => {
+        const own = bidList.filter(b => b.name === name && b.own);
+        return own.length > 0 && own.every(b => b.revealed);
+      };
       const justRevealed = get().justRevealed.filter(name => !confirmed(name));
       const pendingReveals = get().pendingReveals.filter(name => !confirmed(name));
       set({ justRevealed, pendingReveals });
@@ -120,40 +125,53 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
         window.api.wallet.getBids(),
       ]);
       const auctionList = auctions as Auction[];
-      const bidList = bids as Bid[];
+      const bidList = (bids as Bid[]).filter(b => b.own);
       const auctionStates = new Map<string, string>();
-      auctionList.forEach(a => auctionStates.set(a.name, a.state));
-      const auctionIsWinner = new Map<string, boolean | null>();
-      auctionList.forEach(a => auctionIsWinner.set(a.name, a.isWinner));
+      const auctionHighest = new Map<string, number>();
+      auctionList.forEach(a => {
+        auctionStates.set(a.name, a.state);
+        auctionHighest.set(a.name, Number(a.highest) || 0);
+      });
 
-      const wonUnregisteredCount = bidList.filter(b => {
-        const state = auctionStates.get(b.name);
-        const isWinner = auctionIsWinner.get(b.name);
-        return state === 'CLOSED' && isWinner === true && b.revealed && !b.redeemed;
-      }).length;
+      // Per-name sets so multiple bids on one name count once, mirroring the
+      // Dashboard and lifecycle tabs.
+      const wonNames = new Set<string>();
+      const redeemNames = new Set<string>();
+      const revealNames = new Set<string>();
+      const activeNames = new Set<string>();
 
-      const pendingRedeemCount = bidList.filter(b => {
-        const state = auctionStates.get(b.name);
-        const isWinner = auctionIsWinner.get(b.name);
-        return (state === 'CLOSED' || state == null) && b.revealed && !b.redeemed && isWinner !== true;
-      }).length;
+      const bidsByName = new Map<string, Bid[]>();
+      for (const b of bidList) {
+        const list = bidsByName.get(b.name);
+        if (list) list.push(b);
+        else bidsByName.set(b.name, [b]);
+      }
 
-      const pendingRevealCount = bidList.filter(b => {
-        const state = auctionStates.get(b.name);
-        return state === 'REVEAL' && !b.revealed;
-      }).length;
-
-      const activeBidCount = bidList.filter(b => {
-        const state = auctionStates.get(b.name);
-        return state === 'OPENING' || state === 'BIDDING';
-      }).length;
+      for (const [name, ownBids] of bidsByName) {
+        const state = auctionStates.get(name);
+        if (state === 'OPENING' || state === 'BIDDING') {
+          activeNames.add(name);
+          continue;
+        }
+        if (state === 'REVEAL') {
+          if (ownBids.some(b => !b.revealed)) revealNames.add(name);
+          continue;
+        }
+        const highest = auctionHighest.get(name) || 0;
+        for (const b of ownBids) {
+          if (!b.revealed || b.redeemed) continue;
+          const isWinner = highest > 0 && b.value > 0 && b.value >= highest;
+          if (isWinner) wonNames.add(name);
+          else redeemNames.add(name);
+        }
+      }
 
       const summary = {
         openingCount: auctionList.filter(a => a.state === 'OPENING').length,
-        activeBidCount,
-        pendingRevealCount,
-        wonUnregisteredCount,
-        pendingRedeemCount,
+        activeBidCount: activeNames.size,
+        pendingRevealCount: revealNames.size,
+        wonUnregisteredCount: wonNames.size,
+        pendingRedeemCount: redeemNames.size,
         totalLockedHNS: bidList.reduce((sum, b) => sum + b.lockup, 0),
       };
       set({ summary, auctions: auctionList, bids: bidList });
@@ -165,7 +183,23 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
   loadJustRevealed: async () => {
     try {
       const names = await window.api.db.getRevealedNames();
-      if (Array.isArray(names) && names.length > 0) {
+      if (!Array.isArray(names) || names.length === 0) return;
+      try {
+        const bids = await window.api.wallet.getBids() as Bid[];
+        // Keep a marker only while the name still has an own bid without a
+        // matching reveal (covers the gap between sendReveal and hsd
+        // recording the REVEAL record). Stale markers from earlier auctions
+        // are pruned so they cannot mask a new unrevealed bid.
+        const stillPending = names.filter(name => {
+          const own = bids.filter(b => b.name === name && b.own);
+          return own.some(b => !b.revealed);
+        });
+        const confirmed = names.filter(n => !stillPending.includes(n));
+        for (const n of confirmed) {
+          window.api.db.removeRevealedName(n).catch(() => {});
+        }
+        set({ justRevealed: stillPending });
+      } catch {
         set({ justRevealed: names });
       }
     } catch {
@@ -206,28 +240,23 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
   loadJustRedeemed: async () => {
     try {
       const names = await window.api.db.getJustRedeemed();
-      if (Array.isArray(names) && names.length > 0) {
-        // Cross-reference with wallet data: only keep entries where the
-        // wallet still has an unredeemed bid. If the wallet confirms
-        // redemption, we can safely remove the DB entry (avoid unbounded
-        // growth across restarts). The wallet-redeemed flag is stable at
-        // this point (app startup) so there's no flapping concern.
-        try {
-          const bids = await window.api.wallet.getBids() as Bid[];
-          const stillPending = names.filter(n => {
-            const wBid = bids.find(b => b.name === n && b.own);
-            return !wBid || !wBid.redeemed;
-          });
-          const confirmed = names.filter(n => !stillPending.includes(n));
-          if (confirmed.length > 0) {
-            for (const n of confirmed) {
-              window.api.db.removeJustRedeemed(n).catch(() => {});
-            }
-          }
-          set({ justRedeemed: stillPending });
-        } catch {
-          set({ justRedeemed: names });
+      if (!Array.isArray(names) || names.length === 0) return;
+      // The wallet's per-bid reveal/spend state is authoritative. Keep a
+      // marker only when the wallet has no own bid for the name anymore
+      // (the bid was pruned after redeeming) so the settled Lost row can
+      // still be shown. As soon as the wallet knows the bid (including
+      // whether its reveal output was spent), drop the marker so it cannot
+      // hide a genuinely redeemable losing bid.
+      try {
+        const bids = await window.api.wallet.getBids() as Bid[];
+        const stillPending = names.filter(n => !bids.some(b => b.name === n && b.own));
+        const confirmed = names.filter(n => !stillPending.includes(n));
+        for (const n of confirmed) {
+          window.api.db.removeJustRedeemed(n).catch(() => {});
         }
+        set({ justRedeemed: stillPending });
+      } catch {
+        set({ justRedeemed: names });
       }
     } catch { /* DB may not be ready */ }
   },
@@ -243,7 +272,23 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
   loadJustRegistered: async () => {
     try {
       const names = await window.api.db.getJustRegistered();
-      if (Array.isArray(names) && names.length > 0) {
+      if (!Array.isArray(names) || names.length === 0) return;
+      try {
+        const bids = await window.api.wallet.getBids() as Bid[];
+        // Once the winning bid's reveal output has been spent (authoritative
+        // per-bid `redeemed`), the registration is settled and the marker is
+        // no longer needed. Keep markers while no own bid data is available.
+        const stillPending = names.filter(n => {
+          const own = bids.filter(b => b.name === n && b.own);
+          if (own.length === 0) return true;
+          return !own.some(b => b.revealed && b.redeemed);
+        });
+        const confirmed = names.filter(n => !stillPending.includes(n));
+        for (const n of confirmed) {
+          window.api.db.removeJustRegistered(n).catch(() => {});
+        }
+        set({ justRegistered: stillPending });
+      } catch {
         set({ justRegistered: names });
       }
     } catch { /* DB may not be ready */ }
@@ -300,6 +345,15 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
       ]);
 
       const bidList = bids as Bid[];
+      // Own bids grouped per name (a name can have several own bids, e.g. a
+      // registered winner plus a still-redeemable losing bid).
+      const ownBidsByName = new Map<string, Bid[]>();
+      for (const bid of bidList) {
+        if (!bid.own) continue;
+        const list = ownBidsByName.get(bid.name);
+        if (list) list.push(bid);
+        else ownBidsByName.set(bid.name, [bid]);
+      }
       const walletAuctionMap = new Map<string, Auction>();
       (walletAuctions as Auction[]).forEach(a => walletAuctionMap.set(a.name, a));
       const receiptMap = (bidReceipts as Record<string, BidReceipt>) || {};
@@ -383,7 +437,7 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
       for (const name of uniqueNames) {
         const nodeDetail = nodeDetailMap.get(name);
         const walletAuction = walletAuctionMap.get(name);
-        const walletBid = bidList.find(b => b.name === name && b.own);
+        const ownBids = ownBidsByName.get(name) ?? [];
         const receipt = receiptMap[name];
 
         // Derive openHeight from multiple sources with fallbacks:
@@ -462,68 +516,89 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
           );
         }
 
-        // Build userBidData from wallet bid (if it exists)
-        let userBidData: UserBidData | undefined;
-        if (walletBid) {
-          // Determine revealed status:
-          // 1. Direct per-bid RPC flag from hsd's getbids (authoritative
-          //    after the nameHash-based cross-reference in wallet-service)
-          // 2. justRevealed store array (user just revealed via UI)
-          // Do NOT use walletAuction.reveals.length or .hasUnrevealedBids
-          // here — those are auction-level signals that conflate OTHER
-          // bidders' reveals with the user's own. In a Vickrey auction
-          // only the bid owner's REVEAL covenant reveals their bid.
-          const locallyJustRevealed = get().justRevealed.includes(name);
-          const isRevealed = Boolean(
-            walletBid.revealed || locallyJustRevealed,
-          );
+        // ============================================================
+        // Per-bid own state (authoritative).
+        //
+        // wallet-service links each own bid to its own REVEAL by exact
+        // prevout (revealed / reveal value) and checks whether that reveal
+        // output has been spent (registered for a winner, redeemed for a
+        // loser). Never infer revealed/settled from name-level data: it
+        // would mark every own bid on a name as revealed and leave already
+        // registered winners looking like unredeemed losers.
+        // ============================================================
+        const locallyJustRevealed = get().justRevealed.includes(name);
+        const locallyJustRedeemed = get().justRedeemed.includes(name);
+        const locallyJustRegistered = get().justRegistered.includes(name);
+        const closedState = effectiveState === 'CLOSED'
+          || effectiveState === 'TRANSFER'
+          || effectiveState === 'REVOKED'
+          || effectiveState === 'EXPIRED';
+        const singleBid = ownBids.length === 1;
 
-          // For the TRUE bid value, prefer sources in this order:
-          // 1. Local bid receipt (saved at bid time) — works for UNREVEALED
-          //    bids where hsd hides the value on-chain.
-          // 2. walletBid.value (only meaningful AFTER reveal).
-          // 3. walletAuction.bids[].value (revealed bids with value > 0).
-          // 4. Fallback to lockup (last resort for unrevealed without receipt).
-          // receipt stores bidAmount/lockup in HNS (from sendBid's param),
-          // while walletBid values are in dollarydoos (from hsd RPC).
-          // Multiply by 1M to normalise to dollarydoos.
-          let bidValue = receipt ? receipt.bidAmount * 1_000_000 : 0;
-          if (bidValue === 0) bidValue = walletBid.value || 0;
-          if (isRevealed && bidValue === 0) {
-            const revealedBid = walletAuction?.bids?.find(b => b.own && b.value > 0);
-            bidValue = revealedBid?.value || walletBid.lockup || 0;
+        const userBids: UserBidData[] = ownBids.map((bid) => {
+          // Local marker only bridges the gap between broadcast and hsd's
+          // wallet DB recording the REVEAL record.
+          const isRevealed = Boolean(bid.revealed) || locallyJustRevealed;
+
+          // True bid value: authoritative reveal value first (wallet-service
+          // fills it from the reveal covenant), then the wallet's own bid
+          // record, then the local receipt (keyed by name, so only usable
+          // when this name has a single own bid).
+          let bidValue = bid.value || 0;
+          if (bidValue === 0 && receipt && singleBid) {
+            bidValue = receipt.bidAmount * 1_000_000;
+          }
+          const bidLockup = bid.lockup
+            || (receipt && singleBid ? receipt.lockup * 1_000_000 : 0);
+
+          // Winner determination: only meaningful for revealed bids on a
+          // closed auction. A winning bid's true value equals hsd's highest
+          // revealed bid; a losing bid is strictly lower.
+          let isWinner: boolean | null = null;
+          if (isRevealed && closedState) {
+            if (highestBid > 0 && bidValue > 0) {
+              isWinner = bidValue >= highestBid;
+            } else if (ownedNames.has(name)) {
+              isWinner = true;
+            }
           }
 
-          // For the LOCKUP value, prefer the wallet RPC (on-chain truth
-          // from hsd) over the receipt snapshot. The receipt's lockup
-          // reflects the bid parameters at placement time, but may
-          // disagree with on-chain data if the user placed multiple
-          // bids on the same name (receipt is keyed by name only, not
-          // by txid, so it only tracks the most recently saved bid).
-          // Fall back to receipt only when wallet data is unavailable.
-          const bidLockup = walletBid.lockup || (receipt ? receipt.lockup * 1_000_000 : 0);
+          // Settled = the reveal output has been spent (authoritative), or
+          // the corresponding local action marker covers the sync gap.
+          const settled = Boolean(bid.redeemed)
+            || (isWinner === true && locallyJustRegistered)
+            || (isWinner === false && locallyJustRedeemed && isRevealed);
 
-          // Use the justRedeemed list to force redeemed=true even before
-          // hsd syncs the flag (covers the gap between sendRedeem completing
-          // and the next wallet RPC reflecting it).
-          const locallyJustRedeemed = get().justRedeemed.includes(name);
-
-          userBidData = {
-            txid: walletBid.txHash || '',
+          return {
+            txid: bid.txHash || '',
+            outIndex: bid.outIndex,
             value: bidValue,
             lockup: bidLockup,
             revealed: isRevealed,
-            isWinner: null,
-            redeemed: walletBid.redeemed || locallyJustRedeemed,
-            blind: walletBid.blind || receipt?.nonce || undefined,
-            bidHeight: walletBid.height,
+            isWinner,
+            redeemed: settled,
+            blind: bid.blind || (singleBid ? receipt?.nonce : undefined) || undefined,
+            bidHeight: bid.height,
+            revealTxHash: bid.revealTxHash,
+            revealOutIndex: bid.revealOutIndex,
+            revealHeight: bid.revealHeight,
           };
-        } else if (get().justRedeemed.includes(name)) {
+        });
+
+        let userBidData: UserBidData | undefined;
+        if (userBids.length > 0) {
+          // Primary bid: a winning bid if one exists (prefer the still
+          // pending one so the Won tab keeps its Register action), otherwise
+          // the highest-value bid.
+          userBidData = userBids.find(b => b.isWinner === true && !b.redeemed)
+            ?? userBids.find(b => b.isWinner === true)
+            ?? [...userBids].sort((a, b) => (b.value || 0) - (a.value || 0))[0];
+        } else if (locallyJustRedeemed) {
           // Edge case: wallet no longer returns this bid (may have been
           // pruned post-redeem), but we know the user redeemed it.
           // Create a minimal userBidData so the auction stays in the Lost
           // tab as settled rather than falling into the Opened tab.
-          userBidData = {
+          const settledLost: UserBidData = {
             txid: '',
             value: 0,
             lockup: 0,
@@ -531,35 +606,8 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
             isWinner: false,
             redeemed: true,
           };
-        }
-
-        if (userBidData && nodeDetail) {
-          // Reconstruct the RELIABLE bid value for winner determination,
-          // WITHOUT the walletBid.lockup fallback. Lockup includes a blind
-          // (value + disguise) and overestimates the true bid, causing
-          // lost auctions to appear as won when lockup >= node's highest.
-          let reliableValue = receipt ? receipt.bidAmount * 1_000_000 : 0;
-          if (reliableValue === 0) reliableValue = walletBid?.value || 0;
-          if (userBidData.revealed && reliableValue === 0) {
-            const revealedBid = walletAuction?.bids?.find(b => b.own && b.value > 0);
-            reliableValue = revealedBid?.value || 0;
-          }
-          const nodeHighest = nodeDetail.highest as number;
-          if (!nodeHighest || nodeHighest <= 0) {
-            userBidData.isWinner = null;
-          } else if (reliableValue <= 0) {
-            userBidData.isWinner = null;
-          } else {
-            userBidData.isWinner = reliableValue >= nodeHighest;
-          }
-        }
-
-        // Wallet ownership fallback: if checkIsWinner couldn't determine
-        // (isWinner is null), check if the wallet truly owns the name via
-        // getNames() (getnames [true] + auction-state filter). This is
-        // definitive — if the wallet owns the name, the user won.
-        if (userBidData && userBidData.isWinner == null && ownedNames.has(name)) {
-          userBidData.isWinner = true;
+          userBids.push(settledLost);
+          userBidData = settledLost;
         }
 
         // ============================================================
@@ -591,17 +639,20 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
 
         // Total number of bids on this auction from wallet-tracked data.
         // If walletAuction is missing or carries no bid list (the RPC
-        // getauctions alias returns name states only), at least 1 bid exists
-        // when the user has a bid.
-        const totalBids = walletAuction?.bids?.length || (walletBid ? 1 : 0);
+        // getauctions alias returns name states only), fall back to the
+        // number of own bids.
+        const totalBids = walletAuction?.bids?.length || userBids.length || 0;
 
-        // Compute second-highest bid (the Vickrey price — what the winner actually pays).
-        // Filter to revealed bids only (unrevealed = still blind, value not yet known),
-        // exclude the user's own bid, sort descending, take the top.
+        // Vickrey price = second-highest revealed bid (what a winner pays on
+        // registration). hsd's NameState.value is exactly that once reveals
+        // exist; fall back to wallet-tracked non-own revealed bids.
+        const nodeSecondHighest = Number(nodeDetail?.value) || 0;
         const otherRevealedBids = (walletAuction?.bids || [])
-          .filter(b => !b.own && b.value > 0 && b.revealed)
+          .filter(b => !b.own && b.revealed && b.value > 0)
           .sort((a, b) => b.value - a.value);
-        const secondHighestBid = otherRevealedBids.length > 0 ? otherRevealedBids[0].value : 0;
+        const secondHighestBid = nodeSecondHighest > 0
+          ? nodeSecondHighest
+          : (otherRevealedBids.length > 0 ? otherRevealedBids[0].value : 0);
 
         const revealPeriodEnded = blockChainPhase === 'REDEEM' || blockChainPhase === 'CLOSED';
         const unified: UnifiedHnsAuction = {
@@ -616,37 +667,61 @@ export const useAuctionsStore = create<AuctionsStore>((set, get) => ({
           revealPeriodEnded,
           rawState: rawState as NameState,
           userBidData,
+          ...(userBids.length > 0 ? { userBids } : {}),
         };
 
         unifiedAuctions.push(unified);
       }
 
-      // Clean up justRevealed from both memory and DB.
-      // Only trust the per-bid revealed flag, not auction-level signals
-      // (hasReveals/noUnrevealed) for the same reason: other bidders'
-      // reveals don't reveal mine.
-      const namesConfirmedRevealed = get().justRevealed.filter(name => {
-        const wBid = bidList.find(b => b.name === name && b.own);
-        return Boolean(wBid?.revealed);
+      // Clean up justRevealed markers once every own bid on the name has a
+      // matching reveal (or the name no longer has any own bids). Only the
+      // per-bid revealed flag is trusted, not auction-level signals.
+      const justRevealedNow = get().justRevealed;
+      const revealedStillPending = justRevealedNow.filter((name) => {
+        const own = ownBidsByName.get(name) ?? [];
+        return own.some(b => !b.revealed);
       });
-      if (namesConfirmedRevealed.length > 0) {
-        const filtered = get().justRevealed.filter(n => !namesConfirmedRevealed.includes(n));
-        set({ justRevealed: filtered });
-        for (const name of namesConfirmedRevealed) {
+      const confirmedRevealed = justRevealedNow.filter(n => !revealedStillPending.includes(n));
+      if (confirmedRevealed.length > 0) {
+        set({ justRevealed: revealedStillPending });
+        for (const name of confirmedRevealed) {
           window.api.db.removeRevealedName(name).catch(() => {});
         }
       }
 
-      // Clean up justRedeemed: only remove names where the wallet has
-      // confirmed redemption AND the name no longer needs a pending-redeem
-      // badge. To avoid the hsd flag flapping (wallet reports redeemed=true
-      // on one poll, false on the next), we keep the justRedeemed entry as
-      // a permanent marker. The wallet-redeemed flag is checked in the
-      // userBidData build above (walletBid.redeemed || locallyJustRedeemed),
-      // so even with the justRedeemed entry, the flag stays consistent.
-      // Only clean up from DB at startup via loadJustRedeemed cross-reference.
-      // In-memory cleanup is intentionally removed to prevent race conditions
-      // between hsd's wallet sync and the UI state.
+      // Clean up justRedeemed markers once the wallet confirms the spend
+      // (all revealed own bids settled). Keep the marker while the wallet
+      // still reports a revealed, unspent own bid (sync gap) or has no own
+      // bid data at all (pruned history row).
+      const justRedeemedNow = get().justRedeemed;
+      const redeemedStillPending = justRedeemedNow.filter((name) => {
+        const own = ownBidsByName.get(name) ?? [];
+        if (own.length === 0) return true;
+        return own.some(b => b.revealed && !b.redeemed);
+      });
+      const confirmedRedeemed = justRedeemedNow.filter(n => !redeemedStillPending.includes(n));
+      if (confirmedRedeemed.length > 0) {
+        set({ justRedeemed: redeemedStillPending });
+        for (const name of confirmedRedeemed) {
+          window.api.db.removeJustRedeemed(name).catch(() => {});
+        }
+      }
+
+      // Clean up justRegistered markers once the wallet confirms the spend
+      // that registration performs on the winning bid's reveal output.
+      const justRegisteredNow = get().justRegistered;
+      const registeredStillPending = justRegisteredNow.filter((name) => {
+        const own = ownBidsByName.get(name) ?? [];
+        if (own.length === 0) return true;
+        return !own.some(b => b.revealed && b.redeemed);
+      });
+      const confirmedRegistered = justRegisteredNow.filter(n => !registeredStillPending.includes(n));
+      if (confirmedRegistered.length > 0) {
+        set({ justRegistered: registeredStillPending });
+        for (const name of confirmedRegistered) {
+          window.api.db.removeJustRegistered(name).catch(() => {});
+        }
+      }
 
       set({
         unifiedAuctions,

@@ -128,7 +128,10 @@ export interface Transaction {
   /** Transaction fee (dollarydoos) */
   fee: number;
 
-  /** Net amount change for this wallet (dollarydoos, negative = sent) */
+  /**
+   * Amount moved by this transaction for this wallet (dollarydoos,
+   * negative = sent). The transaction fee is reported separately in `fee`.
+   */
   amount: number;
 
   /** Transaction category (send, receive, bid, reveal, redeem, etc.) */

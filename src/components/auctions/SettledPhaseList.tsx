@@ -2,6 +2,12 @@ import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, DollarSign, TrendingUp, Check, Siren, Loader2 } from 'lucide-react';
 import { toPunycode, toUnicode, dollaryDoosToHNS } from '../../lib/name-utils';
+import {
+  getDisplayBid,
+  hasPendingRedeem,
+  hasPendingRegistration,
+  isWinningBidSettled,
+} from '../../lib/bid-state';
 import type { UnifiedHnsAuction } from '../../types/auction';
 
 interface SettledPhaseListProps {
@@ -25,10 +31,12 @@ export function SettledPhaseList({ auctions, variant, currentAction, justRegiste
     [auctions],
   );
 
+  // Per-bid state: a name with a registered winning bid AND an unspent losing
+  // bid belongs to the Won (settled) and Lost (pending) buckets at once.
   const redeemableNames = useMemo(
     () => variant === 'lost'
       ? sorted
-          .filter(a => !a.userBidData?.redeemed && a.userBidData?.isWinner !== true)
+          .filter(a => hasPendingRedeem(a))
           .map(a => a.name)
       : [],
     [sorted, variant],
@@ -37,7 +45,7 @@ export function SettledPhaseList({ auctions, variant, currentAction, justRegiste
   const registerableNames = useMemo(
     () => variant === 'won'
       ? sorted
-          .filter(a => !a.userBidData?.redeemed && a.userBidData?.isWinner === true && !justRegistered.includes(a.name))
+          .filter(a => hasPendingRegistration(a, justRegistered))
           .map(a => a.name)
       : [],
     [sorted, variant, justRegistered],
@@ -103,11 +111,13 @@ export function SettledPhaseList({ auctions, variant, currentAction, justRegiste
           </thead>
           <tbody className="divide-y divide-gray-100 dark:divide-gray-700">
             {sorted.map(a => {
-              const userValue = a.userBidData?.value ?? 0;
+              const displayBid = getDisplayBid(a, variant);
+              const userValue = displayBid?.value ?? a.userBidData?.value ?? 0;
               // Consider settled if:
-              // 1. hsd reports redeemed (persistent truth)
+              // 1. the bid's reveal output has been spent (authoritative:
+              //    REGISTER for a winning bid, REDEEM for a losing bid)
               // 2. Current session action was successful redeem/register for this name
-              //    (covers the gap before hsd syncs the redeemed flag)
+              //    (covers the gap before hsd syncs the spend)
               // 3. Name is in justRegistered list (persisted across restarts)
               const justRedeemedInSession = currentAction?.name === a.name
                 && currentAction?.type === 'redeem'
@@ -117,8 +127,13 @@ export function SettledPhaseList({ auctions, variant, currentAction, justRegiste
                 && currentAction?.type === 'register'
                 && currentAction?.ok === true
                 && !currentAction?.loading;
-              const isJustRegistered = justRegistered.includes(a.name);
-              const isSettled = a.userBidData?.redeemed === true || justRedeemedInSession || justRegisteredInSession || isJustRegistered;
+              const isJustRegistered = variant === 'won' && justRegistered.includes(a.name);
+              const isSettled = variant === 'won'
+                ? Boolean(displayBid && isWinningBidSettled(displayBid, justRegistered, a.name))
+                  || justRegisteredInSession
+                  || isJustRegistered
+                : (displayBid ? displayBid.redeemed === true : a.userBidData?.redeemed === true)
+                  || justRedeemedInSession;
               const isBusy = currentAction?.name === a.name && currentAction?.loading;
               const isActioned = currentAction?.name === a.name && !currentAction?.loading;
 
@@ -271,7 +286,8 @@ export function SettledPhaseList({ auctions, variant, currentAction, justRegiste
       {/* Mobile: stacked rows */}
       <ul className="md:hidden divide-y divide-gray-100 dark:divide-gray-700">
         {sorted.map(a => {
-          const userValue = a.userBidData?.value ?? 0;
+          const displayBid = getDisplayBid(a, variant);
+          const userValue = displayBid?.value ?? a.userBidData?.value ?? 0;
           // Same session-level tracking as desktop table above
           const justRedeemedInSession = currentAction?.name === a.name
             && currentAction?.type === 'redeem'
@@ -281,8 +297,13 @@ export function SettledPhaseList({ auctions, variant, currentAction, justRegiste
             && currentAction?.type === 'register'
             && currentAction?.ok === true
             && !currentAction?.loading;
-          const isJustRegistered = justRegistered.includes(a.name);
-          const isSettled = a.userBidData?.redeemed === true || justRedeemedInSession || justRegisteredInSession || isJustRegistered;
+          const isJustRegistered = variant === 'won' && justRegistered.includes(a.name);
+          const isSettled = variant === 'won'
+            ? Boolean(displayBid && isWinningBidSettled(displayBid, justRegistered, a.name))
+              || justRegisteredInSession
+              || isJustRegistered
+            : (displayBid ? displayBid.redeemed === true : a.userBidData?.redeemed === true)
+              || justRedeemedInSession;
           const isBusy = currentAction?.name === a.name && currentAction?.loading;
           const isActioned = currentAction?.name === a.name && !currentAction?.loading;
 

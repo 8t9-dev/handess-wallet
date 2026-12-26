@@ -37,17 +37,31 @@ describe('normalizeTag', () => {
     expect(normalizeTag('  Coffee ')).toBe('coffee');
   });
 
-  it('accepts underscores and hyphens', () => {
+  it('accepts underscores, hyphens, and leading punctuation', () => {
     expect(normalizeTag('coffee_shop')).toBe('coffee_shop');
     expect(normalizeTag('real-estate')).toBe('real-estate');
+    expect(normalizeTag('-leading')).toBe('-leading');
   });
 
-  it('rejects empty, oversized, and unsafe tags', () => {
+  it('accepts URLs and other punctuated tags', () => {
+    expect(normalizeTag('https://8t9.dev')).toBe('https://8t9.dev');
+    expect(normalizeTag(' HTTPS://8T9.DEV/path?x=1&y=2#top ')).toBe('https://8t9.dev/path?x=1&y=2#top');
+    expect(normalizeTag('mailto:dev@8t9.dev')).toBe('mailto:dev@8t9.dev');
+  });
+
+  it('rejects empty, whitespace, markup, control, and oversized tags', () => {
     expect(normalizeTag('')).toBeNull();
-    expect(normalizeTag('-leading')).toBeNull();
     expect(normalizeTag('has space')).toBeNull();
-    expect(normalizeTag('x'.repeat(33))).toBeNull();
     expect(normalizeTag('<script>')).toBeNull();
+    expect(normalizeTag('https://8t9.dev/<bad>')).toBeNull();
+    expect(normalizeTag('coffee\u0007')).toBeNull();
+    expect(normalizeTag('x'.repeat(251))).toBeNull();
+  });
+
+  it('caps tags at the TXT payload byte limit', () => {
+    expect(normalizeTag('x'.repeat(250))).toBe('x'.repeat(250));
+    expect(normalizeTag('é'.repeat(125))).toBe('é'.repeat(125));
+    expect(normalizeTag('é'.repeat(126))).toBeNull();
   });
 });
 
@@ -63,6 +77,11 @@ describe('extractTagsFromText', () => {
   it('ignores non-tag TXT values and unsafe entries', () => {
     expect(extractTagsFromText('hello world')).toEqual([]);
     expect(extractTagsFromText('tag:<bad>,good')).toEqual(['good']);
+  });
+
+  it('extracts URL tags', () => {
+    expect(extractTagsFromText('tag: https://8t9.dev')).toEqual(['https://8t9.dev']);
+    expect(extractTagsFromText('tag:https://8t9.dev,coffee')).toEqual(['https://8t9.dev', 'coffee']);
   });
 
   it('deduplicates repeated tags', () => {
@@ -128,14 +147,14 @@ describe('parseIndexRecord', () => {
       expiryBlock: 20,
       recordTypes: ['NS'],
       ns: ['ns1.example.'],
-      tags: ['Coffee', 'coffee', '<bad>'],
+      tags: ['Coffee', 'coffee', '<bad>', 'https://8t9.dev'],
       hasNS: true,
       hasWebsite: true,
     });
 
     expect(record).not.toBeNull();
     expect(record!.name).toBe('example');
-    expect(record!.tags).toEqual(['coffee']);
+    expect(record!.tags).toEqual(['coffee', 'https://8t9.dev']);
     expect(record!.hasNS).toBe(true);
   });
 
@@ -203,6 +222,13 @@ describe('matchesIndexQuery', () => {
     expect(matchesIndexQuery(record, { tags: ['coffee'] })).toBe(true);
     expect(matchesIndexQuery(record, { tags: ['coffee', 'sale'] })).toBe(true);
     expect(matchesIndexQuery(record, { tags: ['coffee', 'health'] })).toBe(false);
+  });
+
+  it('matches URL tags via selected tags and tag: shorthand', () => {
+    const urlRecord = makeRecord({ tags: ['https://8t9.dev'] });
+    expect(matchesIndexQuery(urlRecord, { tags: ['https://8t9.dev'] })).toBe(true);
+    expect(matchesIndexQuery(urlRecord, { query: 'tag:https://8t9.dev' })).toBe(true);
+    expect(matchesIndexQuery(urlRecord, { tags: ['https://other.dev'] })).toBe(false);
   });
 
   it('applies record and state filters', () => {

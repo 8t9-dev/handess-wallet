@@ -11,6 +11,8 @@ import { useHnsPrice } from '../hooks/useHnsPrice';
 import { Link } from 'react-router-dom';
 import { dollaryDoosToHNS } from '../lib/name-utils';
 import { copyText } from '../lib/clipboard';
+import { getUserBids, isWinningBidSettled } from '../lib/bid-state';
+import type { UnifiedHnsAuction } from '../types/auction';
 
 interface TxRecord {
   hash: string;
@@ -22,10 +24,16 @@ interface TxRecord {
   rowId?: string;
 }
 
-// Re-export bucketAuctions for dashboard to use same logic as Auctions page
+// Dashboard pending counts. Uses the same per-bid state as the Auctions tabs:
+// a winning bid is settled once its reveal output is spent (registered) or
+// justRegistered contains the name; a losing bid is settled once its reveal
+// output is spent (redeemed). Each name is counted at most once per bucket,
+// and a single name can contribute to both registration and redemption when
+// it has separate winning and losing bids.
 function bucketAuctionsDashboard(auctions: Array<{
   name?: string;
-  userBidData?: { isWinner?: boolean | null; redeemed?: boolean; revealed?: boolean };
+  userBidData?: UnifiedHnsAuction['userBidData'];
+  userBids?: UnifiedHnsAuction['userBids'];
   blockchainState: 'OPENING' | 'BIDDING' | 'REVEAL' | 'REDEEM' | 'CLOSED';
 }>, justRegistered: string[]): {
   pendingReveals: number;
@@ -37,30 +45,26 @@ function bucketAuctionsDashboard(auctions: Array<{
   let pendingRegistrations = 0;
 
   for (const a of auctions) {
-    const hasUserBid = !!a.userBidData;
-    if (!hasUserBid) continue;
-
-    const isWinner = a.userBidData?.isWinner === true;
-    const redeemed = a.userBidData?.redeemed === true;
-    const isRevealed = a.userBidData?.revealed === true;
-    const isJustRegistered = a.name ? justRegistered.includes(a.name) : false;
-    const isSettled = redeemed || isJustRegistered;
+    const bids = getUserBids(a);
+    if (bids.length === 0) continue;
     const phase = a.blockchainState;
 
     switch (phase) {
       case 'REVEAL':
-        if (!isRevealed) pendingReveals++;
+        if (bids.some(b => !b.revealed)) pendingReveals++;
         break;
       case 'REDEEM':
-        if (!redeemed) pendingRedeems++;
-        break;
-      case 'CLOSED':
-        if (isWinner) {
-          if (!isSettled) pendingRegistrations++;
-        } else if (!redeemed) {
+      case 'CLOSED': {
+        const wins = bids.filter(b => b.isWinner === true);
+        const losses = bids.filter(b => b.isWinner === false);
+        if (wins.some(b => !isWinningBidSettled(b, justRegistered, a.name))) {
+          pendingRegistrations++;
+        }
+        if (losses.some(b => !b.redeemed)) {
           pendingRedeems++;
         }
         break;
+      }
     }
   }
 

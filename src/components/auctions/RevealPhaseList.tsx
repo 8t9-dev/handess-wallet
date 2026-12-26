@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import { ArrowUpRight, Clock, Shield, EyeOff, DollarSign, TrendingUp, Check, Siren, Loader2, Eye } from 'lucide-react';
 import { toPunycode, toUnicode, dollaryDoosToHNS, blocksToTimeLeft } from '../../lib/name-utils';
+import { hasPendingReveal, summarizeBids } from '../../lib/bid-state';
 import type { UnifiedHnsAuction } from '../../types/auction';
 import type { NetworkName } from '../../lib/constants';
 
@@ -51,8 +52,9 @@ export function RevealPhaseList({ auctions, network, currentAction, onReveal, on
     [auctions],
   );
 
+  // A name still needs revealing while ANY of its own bids lacks a reveal.
   const unrevealedNames = useMemo(
-    () => sorted.filter(a => a.userBidData?.revealed !== true).map(a => a.name),
+    () => sorted.filter(a => hasPendingReveal(a)).map(a => a.name),
     [sorted],
   );
 
@@ -97,12 +99,14 @@ export function RevealPhaseList({ auctions, network, currentAction, onReveal, on
           </thead>
           <tbody className="divide-y divide-gray-100 dark:divide-gray-700">
             {sorted.map(a => {
-              const userValue = a.userBidData?.value ?? 0;
-              const userLockup = a.userBidData?.lockup ?? 0;
+              const summary = summarizeBids(a);
+              const userValue = summary.value;
+              const userLockup = summary.lockup;
               const disguise = userValue > 0 ? Math.max(0, userLockup - userValue) : 0;
               const blocks = a.blocksUntilNext ?? 0;
               const urgent = blocks > 0 && blocks <= 144;
-              const isRevealed = a.userBidData?.revealed === true;
+              // Only fully revealed when every own bid on the name is revealed.
+              const isRevealed = summary.allRevealed;
               const periodEnded = a.revealPeriodEnded === true;
               const isBusy = currentAction?.name === a.name && currentAction?.loading;
               const isActioned = currentAction?.name === a.name && !currentAction?.loading;
@@ -202,12 +206,13 @@ export function RevealPhaseList({ auctions, network, currentAction, onReveal, on
       {/* Mobile: stacked rows */}
       <ul className="md:hidden divide-y divide-gray-100 dark:divide-gray-700">
         {sorted.map(a => {
-          const userValue = a.userBidData?.value ?? 0;
-          const userLockup = a.userBidData?.lockup ?? 0;
+          const summary = summarizeBids(a);
+          const userValue = summary.value;
+          const userLockup = summary.lockup;
           const disguise = userValue > 0 ? Math.max(0, userLockup - userValue) : 0;
           const blocks = a.blocksUntilNext ?? 0;
           const urgent = blocks > 0 && blocks <= 144;
-          const isRevealed = a.userBidData?.revealed === true;
+          const isRevealed = summary.allRevealed;
           const periodEnded = a.revealPeriodEnded === true;
           const isBusy = currentAction?.name === a.name && currentAction?.loading;
           const isActioned = currentAction?.name === a.name && !currentAction?.loading;

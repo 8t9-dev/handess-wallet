@@ -16,13 +16,38 @@ export const INDEX_VERSION = 1;
 export const MAX_TAGS_PER_NAME = 12;
 export const MAX_NS_PER_NAME = 8;
 export const MAX_TXT_PREVIEWS = 3;
+/** hsd limits each TXT string to 255 bytes; the `tag: ` prefix uses 5. */
+export const MAX_TAG_BYTES = 250;
 
-const TAG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+// Tags may be free-form labels or URLs (for example `https://8t9.dev`).
+// Reject whitespace, markup, and control characters, but do not restrict the
+// punctuation or leading characters a tag can use.
+const TAG_PATTERN = /^[^\s<>]+$/;
 
-/** Normalize a user/tag value. Returns null when it is not a safe tag. */
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+function utf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (const char of value) {
+    const codePoint = char.codePointAt(0) ?? 0;
+    bytes += codePoint <= 0x7f ? 1 : codePoint <= 0x7ff ? 2 : codePoint <= 0xffff ? 3 : 4;
+  }
+  return bytes;
+}
+
+/** Normalize a user/tag value. Returns null when it is empty, unsafe, or too large for one TXT string. */
 export function normalizeTag(value: string): string | null {
   const tag = value.trim().toLowerCase();
-  return TAG_PATTERN.test(tag) ? tag : null;
+  if (!tag || tag.length > MAX_TAG_BYTES) return null;
+  if (!TAG_PATTERN.test(tag) || hasControlCharacter(tag)) return null;
+  if (utf8ByteLength(tag) > MAX_TAG_BYTES) return null;
+  return tag;
 }
 
 /** Parse tags out of a TXT record value. `tag:sale,coffee` yields two. */

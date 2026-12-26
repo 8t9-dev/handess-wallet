@@ -33,6 +33,17 @@ describe('parseTagCsv', () => {
     ]);
   });
 
+  it('accepts URL tags in bulk imports', () => {
+    const result = parseTagCsv(
+      'name,tags\nexample,https://8t9.dev\nsecond,"tag: https://8t9.dev, coffee"\n',
+    );
+    expect(result.errors).toEqual([]);
+    expect(result.rows).toEqual([
+      { line: 2, name: 'example', tags: ['https://8t9.dev'], invalidTags: [] },
+      { line: 3, name: 'second', tags: ['coffee', 'https://8t9.dev'], invalidTags: [] },
+    ]);
+  });
+
   it('requires name and tags columns', () => {
     expect(parseTagCsv('name,state\nexample,CLOSED\n').errors[0]).toContain('Missing "tags"');
     expect(parseTagCsv('tags\nexample\n').errors[0]).toContain('Missing "name"');

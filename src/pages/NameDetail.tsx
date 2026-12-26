@@ -413,10 +413,22 @@ export function NameDetail() {
               <tbody>
                 {walletBids.map((b, i) => {
                   const blindAmt = b.lockup - (b.revealed ? (b.value || 0) : 0);
+                  // Per-bid state: `revealed` and `redeemed` (reveal output
+                  // spent) come from the wallet's own reveal/spend data, so
+                  // a registered winning bid is never shown as still
+                  // redeemable, and a losing bid on the same name is not
+                  // mislabelled as registered.
                   let bidState = 'Unrevealed';
-                  if (b.redeemed) bidState = 'Redeemed';
-                  else if (b.revealed && walletAuction?.isWinner === true) bidState = 'Registered';
-                  else if (b.revealed) bidState = 'Revealed';
+                  if (b.revealed) {
+                    const closedAuction = effectiveState === 'CLOSED' || effectiveState === 'TRANSFER';
+                    if (!b.own || !closedAuction) {
+                      bidState = 'Revealed';
+                    } else {
+                      const won = detail.highest > 0 && (b.value || 0) >= detail.highest;
+                      if (won) bidState = b.redeemed ? 'Registered' : 'Won — Unregistered';
+                      else bidState = b.redeemed ? 'Redeemed' : 'Lost — Redeemable';
+                    }
+                  }
                   const ts = blockTimestamp(b.height, blockHeight, blockTimes, network);
                   return (
                     <tr key={b.txHash || i} className="border-b border-gray-100 dark:border-gray-800 last:border-0 hover:bg-gray-50 dark:hover:bg-gray-800/50">
@@ -431,6 +443,8 @@ export function NameDetail() {
                           bidState === 'Registered' ? 'bg-green-100 text-green-700' :
                           bidState === 'Redeemed' ? 'bg-gray-100 text-gray-600' :
                           bidState === 'Revealed' ? 'bg-orange-100 text-orange-700' :
+                          bidState === 'Won — Unregistered' ? 'bg-amber-100 text-amber-700' :
+                          bidState === 'Lost — Redeemable' ? 'bg-orange-100 text-orange-700' :
                           'bg-yellow-100 text-yellow-700'
                         }`}>{bidState}</span>
                       </td>

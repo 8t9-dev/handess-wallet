@@ -271,6 +271,13 @@ describe('getUrgentAction', () => {
     expect(getUrgentAction('REDEEM', losing).urgency).toBe('high');
   });
 
+  it('returns no action for REDEEM phase once the losing bid is already redeemed', () => {
+    const settled: UserBidData = { ...userBid, isWinner: false, revealed: true, redeemed: true };
+    const action = getUrgentAction('REDEEM', settled);
+    expect(action.type).toBe('none');
+    expect(action.urgency).toBe('low');
+  });
+
   it('returns medium for BIDDING phase', () => {
     expect(getUrgentAction('BIDDING', userBid).urgency).toBe('medium');
   });

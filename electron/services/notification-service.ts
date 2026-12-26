@@ -107,13 +107,22 @@ export class NotificationService extends EventEmitter {
   /**
    * Compute all pending actions that require user attention.
    *
-   * Logic (phase-aware, cross-referenced with wallet auction data to
-   * defeat stale `revealed` flags):
+   * Per-bid, authoritative state (see WalletService.getBids):
+   *   bid.revealed  — a matching own REVEAL exists for this bid's prevout
+   *   bid.value     — the revealed (true) bid value
+   *   bid.redeemed  — the reveal output has been spent (registered if the
+   *                   bid won, redeemed if it lost)
    *
-   *   REVEAL  — name in REVEAL phase, user has an unrevealed bid
-   *   REDEEM  — name in CLOSED phase, user has a revealed + unredeemed losing bid
-   *   REGISTER — name in CLOSED phase, user won (owns the name) but hasn't sent UPDATE yet
+   * Pending actions per name (counted once per name):
+   *   REVEAL   — auction in REVEAL phase with an unrevealed own bid
+   *   REDEEM   — CLOSED auction with a revealed, unspent losing bid
+   *   REGISTER — CLOSED auction with a revealed, unspent winning bid
    *   FINALIZE — wallet has an auction in CLOSING/CLOSED with a pending transfer
+   *
+   * A winning bid's reveal output is spent by the REGISTER transaction, so
+   * once the user registers, `bid.redeemed` becomes true and the bid is no
+   * longer pending. Losing bids on the same name keep their own unspent
+   * reveal output and are reported independently.
    */
   async getPendingActions(_height: number): Promise<PendingActionsResult> {
     let pendingReveals = 0;
@@ -124,86 +133,94 @@ export class NotificationService extends EventEmitter {
     const pendingRedeemNames: string[] = [];
     const pendingRegisterNames: string[] = [];
 
-    // Load locally-persisted action markers to account for the gap
-    // between user action (reveal/redeem) and hsd wallet sync.
+    // Locally-persisted action markers cover the gap between a successful
+    // user action (tx broadcast) and hsd's wallet DB reflecting it.
     const locallyRevealed = new Set<string>();
     const locallyRedeemed = new Set<string>();
+    const locallyRegistered = new Set<string>();
     try {
       const revealed = this.dbService.getRevealedNames();
       if (Array.isArray(revealed)) revealed.forEach(n => locallyRevealed.add(n));
       const redeemed = this.dbService.getJustRedeemed();
       if (Array.isArray(redeemed)) redeemed.forEach(n => locallyRedeemed.add(n));
+      const registered = this.dbService.getJustRegistered();
+      if (Array.isArray(registered)) registered.forEach(n => locallyRegistered.add(n));
     } catch { /* DB not ready */ }
 
     try {
-      const bids = await this.walletService.getBids();
+      const bids = (await this.walletService.getBids()).filter(b => b.own);
 
-      // Cross-reference each bid with its on-chain name state.
+      const bidsByName = new Map<string, typeof bids>();
+      for (const bid of bids) {
+        if (!bid.name) continue;
+        const list = bidsByName.get(bid.name);
+        if (list) list.push(bid);
+        else bidsByName.set(bid.name, [bid]);
+      }
+      const names = [...bidsByName.keys()];
+
+      // Cross-reference each name with its on-chain state.
       const nameInfos = await Promise.allSettled(
-        bids.map((b) => this.nodeService.getNameInfo(b.name)),
+        names.map((name) => this.nodeService.getNameInfo(name)),
       );
+      const infoByName = new Map<string, Awaited<ReturnType<NodeService['getNameInfo']>>>();
+      names.forEach((name, i) => {
+        const result = nameInfos[i];
+        if (result.status === 'fulfilled') infoByName.set(name, result.value);
+      });
 
-      // Fetch wallet auction data for reliable isWinner determination.
-      // walletService.getAuctions() cross-references wallet-owned names,
-      // which is more reliable than comparing bid values against highest
-      // (which involves unit conversion and edge cases).
-      const winnerNames = new Set<string>();
-      try {
-        const auctions = await this.walletService.getAuctions();
-        for (const a of auctions) {
-          if (a.isWinner === true && a.state === 'CLOSED') {
-            winnerNames.add(a.name);
+      for (const [name, nameBids] of bidsByName) {
+        const info = infoByName.get(name);
+        if (!info) continue;
+        const state = info.status as string;
+
+        if (state === 'REVEAL') {
+          // Any own bid without a matching reveal still needs revealing
+          // (unless the user just broadcast a reveal and hsd hasn't caught up).
+          const hasUnrevealed = nameBids.some(b => !b.revealed);
+          if (hasUnrevealed && !locallyRevealed.has(name)) {
+            pendingReveals++;
+            if (pendingRevealNames.length < MAX_NAMES_IN_PAYLOAD) pendingRevealNames.push(name);
+          }
+          continue;
+        }
+
+        if (state !== 'CLOSED') continue;
+
+        const highest = typeof info.highestBid === 'number'
+          ? Math.round(info.highestBid * 1_000_000)
+          : 0;
+
+        let needsRedeem = false;
+        let needsRegister = false;
+
+        for (const bid of nameBids) {
+          const isRevealed = Boolean(bid.revealed) || locallyRevealed.has(name);
+          if (!isRevealed) continue; // unrevealed bids cannot be redeemed/registered
+
+          // Reveal output spent → gone: a winning bid is already registered /
+          // the name moved on, and a losing bid has already been redeemed.
+          if (bid.redeemed) continue;
+
+          // The winning bid's reveal output becomes the name owner until the
+          // REGISTER transaction spends it. Compare the true bid value with
+          // hsd's highest revealed bid (converted to dollarydoos).
+          const isWinner = highest > 0 && bid.value > 0 && bid.value >= highest;
+
+          if (isWinner) {
+            if (!locallyRegistered.has(name)) needsRegister = true;
+          } else {
+            if (!locallyRedeemed.has(name)) needsRedeem = true;
           }
         }
-      } catch {
-        // best-effort; fall back to value comparison below
-      }
 
-      // Deduplicate by name — multiple bids on the same name should only
-      // count once, matching the Dashboard and Reveal Phase tab logic.
-      const seenReveal = new Set<string>();
-      const seenRedeem = new Set<string>();
-      const seenRegister = new Set<string>();
-
-      for (let i = 0; i < bids.length; i++) {
-        const result = nameInfos[i];
-        if (result.status === 'rejected') continue;
-        const info = result.value;
-        const state = info.status as string;
-        const bid = bids[i];
-
-        // Trust the per-bid revealed flag from hsd's wallet RPC. Vickrey
-        // privacy means only the bid owner's own REVEAL covenant reveals
-        // their bid; another bidder's reveal does not reveal mine.
-        // The getBids() cross-reference in wallet-service already patches
-        // stale `false` flags using nameHash-based matching, so we can
-        // rely on `bid.revealed` here without auction-level workarounds
-        // (which were prone to false positives when the auction had any
-        // reveal by other bidders).
-        // Also check the locally-revealed list to account for the gap
-        // between user action and hsd wallet sync.
-        const isRevealed = Boolean(bid.revealed) || locallyRevealed.has(bid.name);
-        const isRedeemed = Boolean(bid.redeemed) || locallyRedeemed.has(bid.name);
-
-        if (state === 'REVEAL' && !isRevealed && !seenReveal.has(bid.name)) {
-          seenReveal.add(bid.name);
-          pendingReveals++;
-          if (pendingRevealNames.length < MAX_NAMES_IN_PAYLOAD) pendingRevealNames.push(bid.name);
-        } else if (state === 'CLOSED' && isRevealed && !isRedeemed && !seenRedeem.has(bid.name)) {
-          seenRedeem.add(bid.name);
+        if (needsRegister) {
+          pendingRegistrations++;
+          if (pendingRegisterNames.length < MAX_NAMES_IN_PAYLOAD) pendingRegisterNames.push(name);
+        }
+        if (needsRedeem) {
           pendingRedeems++;
-          if (pendingRedeemNames.length < MAX_NAMES_IN_PAYLOAD) pendingRedeemNames.push(bid.name);
-        } else if (state === 'CLOSED' && isRevealed && !isRedeemed && !seenRegister.has(bid.name)) {
-          // Determine if the user won: prefer wallet's isWinner from
-          // getAuctions() (which checks wallet-owned names), fall back
-          // to comparing bid value against highest (normalized to dollarydoos).
-          const isWinner = winnerNames.has(bid.name)
-            || (typeof info.highestBid === 'number' && bid.value >= info.highestBid * 1_000_000);
-          if (isWinner) {
-            seenRegister.add(bid.name);
-            pendingRegistrations++;
-            if (pendingRegisterNames.length < MAX_NAMES_IN_PAYLOAD) pendingRegisterNames.push(bid.name);
-          }
+          if (pendingRedeemNames.length < MAX_NAMES_IN_PAYLOAD) pendingRedeemNames.push(name);
         }
       }
 

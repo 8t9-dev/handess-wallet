@@ -31,6 +31,17 @@ describe('parseTagList', () => {
     expect(result.invalid).toEqual(['<bad>']);
   });
 
+  it('accepts URL tags with or without a tag: prefix', () => {
+    expect(parseTagList('coffee, https://8t9.dev').tags).toEqual([
+      'coffee',
+      'https://8t9.dev',
+    ]);
+    expect(parseTagList('tag: https://8t9.dev')).toEqual({
+      tags: ['https://8t9.dev'],
+      invalid: [],
+    });
+  });
+
   it('deduplicates repeated tags', () => {
     expect(parseTagList('coffee, coffee, COFFEE').tags).toEqual(['coffee']);
   });
@@ -45,6 +56,13 @@ describe('extractDomainTags', () => {
       { type: 'TXT', txt: ['tag:sale,food'] },
     ];
     expect(extractDomainTags(records)).toEqual(['coffee', 'food', 'sale']);
+  });
+
+  it('reads URL tags back from TXT records', () => {
+    const records: DNSRecord[] = [
+      { type: 'TXT', txt: ['tag: https://8t9.dev'] },
+    ];
+    expect(extractDomainTags(records)).toEqual(['https://8t9.dev']);
   });
 });
 
@@ -82,6 +100,17 @@ describe('applyTagsToRecords', () => {
     const updated = applyTagsToRecords([mixed], ['new']);
     expect(updated).toContainEqual({ type: 'TXT', txt: ['keep-me'] });
     expect(updated).toContainEqual({ type: 'TXT', txt: ['tag: new'] });
+  });
+
+  it('writes URL tags as tag TXT records', () => {
+    const updated = applyTagsToRecords(
+      [NS, { type: 'TXT', txt: ['tag: old'] }],
+      ['https://8t9.dev'],
+    );
+    expect(updated).toEqual([
+      NS,
+      { type: 'TXT', txt: ['tag: https://8t9.dev'] },
+    ]);
   });
 });
 

@@ -83,6 +83,20 @@ function resolveHsdModule(name) {
   return require(name);
 }
 
+const MAX_TAG_BYTES = 250; // hsd TXT string limit (255) minus the `tag: ` prefix
+
+function normalizeTag(value) {
+  const tag = String(value).trim().toLowerCase();
+  if (!tag || tag.length > MAX_TAG_BYTES) return null;
+  if (!/^[^\s<>]+$/.test(tag)) return null;
+  for (let i = 0; i < tag.length; i++) {
+    const code = tag.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return null;
+  }
+  if (Buffer.byteLength(tag, 'utf8') > MAX_TAG_BYTES) return null;
+  return tag;
+}
+
 function parseTags(resource) {
   const tags = new Set();
   for (const record of resource.records) {
@@ -92,8 +106,8 @@ function parseTags(resource) {
       if (!/^tag\s*:/i.test(value)) continue;
       const payload = value.replace(/^tag\s*:/i, '');
       for (const part of payload.split(/[,\s]+/)) {
-        const tag = part.trim().toLowerCase();
-        if (/^[a-z0-9][a-z0-9_-]{0,31}$/.test(tag)) tags.add(tag);
+        const tag = normalizeTag(part);
+        if (tag) tags.add(tag);
       }
     }
   }

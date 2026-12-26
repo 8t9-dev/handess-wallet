@@ -101,6 +101,39 @@ describe('WalletService.applyTags', () => {
     ]);
   });
 
+  it('writes URL tags as tag TXT records', async () => {
+    const service = makeService([
+      { type: 'TXT', txt: ['keep'] },
+    ], calls);
+
+    const result = await service.applyTags([
+      { name: 'example', tags: ['https://8t9.dev'] },
+    ], '');
+
+    expect(result).toEqual([
+      { name: 'example', success: true, skipped: false, txid: 'tx-1' },
+    ]);
+    expect(calls.sendUpdate[0].records).toEqual([
+      { type: 'TXT', txt: ['keep'] },
+      { type: 'TXT', txt: ['tag: https://8t9.dev'] },
+    ]);
+  });
+
+  it('skips a name whose URL tag is already set', async () => {
+    const service = makeService([
+      { type: 'TXT', txt: ['tag: https://8t9.dev'] },
+    ], calls);
+
+    const result = await service.applyTags([
+      { name: 'example', tags: ['https://8t9.dev'] },
+    ], '');
+
+    expect(result).toEqual([
+      { name: 'example', success: true, skipped: true },
+    ]);
+    expect(calls.sendUpdate).toHaveLength(0);
+  });
+
   it('returns a per-name error without aborting the batch', async () => {
     const service = makeService([{ type: 'TXT', txt: ['keep'] }], calls, { failSend: true });
 

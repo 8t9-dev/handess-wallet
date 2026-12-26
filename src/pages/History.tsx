@@ -9,7 +9,12 @@ import { Link } from 'react-router-dom';
 import { useConnectionStore } from '../stores/connection-store';
 import { dollaryDoosToHNS, getUnicodeName, formatNameWithUnicode } from '../lib/name-utils';
 import { copyText } from '../lib/clipboard';
-import { ChevronLeft, ChevronRight, ArrowUp, ArrowDown } from 'lucide-react';
+import {
+  createTransactionSearchIndex,
+  filterTransactionSearchIndex,
+  getTransactionTypeLabel,
+} from '../lib/tx-search';
+import { ChevronLeft, ChevronRight, ArrowUp, ArrowDown, Search, X } from 'lucide-react';
 
 const PAGE_SIZE = 100;
 
@@ -66,15 +71,35 @@ export function History() {
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [page, setPage] = useState(1);
   const [sortAsc, setSortAsc] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
 
-  const totalPages = Math.max(1, Math.ceil(transactions.length / PAGE_SIZE));
+  // Precompute searchable text once per history load, then filter as the
+  // user types. Whitespace-separated terms are AND-ed.
+  const searchIndex = useMemo(
+    () => createTransactionSearchIndex(transactions),
+    [transactions],
+  );
+  const filteredTxs = useMemo(
+    () => filterTransactionSearchIndex(searchIndex, searchQuery),
+    [searchIndex, searchQuery],
+  );
+  const isSearching = searchQuery.trim().length > 0;
+
+  const totalPages = Math.max(1, Math.ceil(filteredTxs.length / PAGE_SIZE));
   const paginatedTxs = useMemo(() => {
-    const sorted = [...transactions].sort((a, b) => {
+    const sorted = [...filteredTxs].sort((a, b) => {
       const diff = (a.time || 0) - (b.time || 0);
       return sortAsc ? diff : -diff;
     });
     return sorted.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
-  }, [transactions, page, sortAsc]);
+  }, [filteredTxs, page, sortAsc]);
+
+  const updateSearchQuery = (value: string) => {
+    setSearchQuery(value);
+    setPage(1);
+  };
+
+  const clearSearch = () => updateSearchQuery('');
 
   const copyToClipboard = async (hash: string, key: string) => {
     if (!(await copyText(hash))) return;
@@ -115,16 +140,10 @@ export function History() {
     return hns >= 0 ? `+${hns.toFixed(6)}` : `${hns.toFixed(6)}`;
   };
 
-  const formatType = (category: string | undefined, amount: number) => {
-    if (category && !['send', 'receive'].includes(category)) {
-      return category.charAt(0).toUpperCase() + category.slice(1);
-    }
-    return amount < 0 ? 'Sent' : 'Received';
-  };
-
   const exportCSV = () => {
     const headers = ['Date', 'Type', 'Event', 'TX Hash', 'Height', 'Amount (HNS)', 'Fee (HNS)', 'Confirmations'];
-    const rows = transactions.map(tx => [
+    // Export exactly what is currently shown (filtered when a search is active).
+    const rows = filteredTxs.map(tx => [
       tx.time ? new Date(tx.time * 1000).toISOString() : 'Pending',
       tx.category || '',
       formatEvent(tx),
@@ -177,13 +196,16 @@ export function History() {
         <div>
           <h1 className="text-2xl font-bold">Transaction History</h1>
           <p className="text-gray-500 dark:text-gray-400">
-            {transactions.length} transactions
+            {isSearching
+              ? `${filteredTxs.length} of ${transactions.length} transactions`
+              : `${transactions.length} transactions`}
           </p>
         </div>
         <div className="flex gap-2">
           <button
             onClick={exportCSV}
-            disabled={transactions.length === 0}
+            disabled={filteredTxs.length === 0}
+            title={isSearching ? 'Export the filtered transactions to CSV' : 'Export all transactions to CSV'}
             className="px-4 py-2 text-sm bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 disabled:opacity-50"
           >
             Export CSV
@@ -198,6 +220,38 @@ export function History() {
         </div>
       </div>
 
+      {/* Search field */}
+      <div className="relative max-w-xl">
+        <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
+        <input
+          type="text"
+          value={searchQuery}
+          onChange={(e) => updateSearchQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && searchQuery) {
+              e.preventDefault();
+              clearSearch();
+            }
+          }}
+          placeholder="Search by name, event, tx hash, type, amount, height, or date..."
+          aria-label="Search transaction history"
+          spellCheck={false}
+          autoComplete="off"
+          className="w-full pl-10 pr-10 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-800 focus:outline-none focus:ring-2 focus:ring-hns-500 focus:border-transparent"
+        />
+        {searchQuery && (
+          <button
+            type="button"
+            onClick={clearSearch}
+            aria-label="Clear search"
+            title="Clear search"
+            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 rounded-md text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 hover:bg-gray-100 dark:hover:bg-gray-700 transition-colors"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+      </div>
+
       {error && (
         <div className="p-4 rounded-lg bg-red-50 dark:bg-red-900/20 text-red-700">
           {error}
@@ -208,6 +262,16 @@ export function History() {
         <div className="card p-8 text-center text-gray-500">Loading transactions...</div>
       ) : transactions.length === 0 ? (
         <div className="card p-8 text-center text-gray-500">No transactions found</div>
+      ) : filteredTxs.length === 0 ? (
+        <div className="card p-8 text-center text-gray-500">
+          <p>No transactions match &ldquo;{searchQuery.trim()}&rdquo;.</p>
+          <button
+            onClick={clearSearch}
+            className="mt-3 text-sm text-hns-600 hover:underline"
+          >
+            Clear search
+          </button>
+        </div>
       ) : (
         <div className="table-container">
           <table className="w-full">
@@ -238,7 +302,7 @@ export function History() {
                       {tx.time ? formatTime(tx.time) : 'Pending'}
                     </td>
                     <td className="px-4 py-3 text-sm">
-                      <div className="font-medium">{formatType(tx.category, tx.amount)}</div>
+                      <div className="font-medium">{getTransactionTypeLabel(tx.category, tx.amount)}</div>
                     </td>
                     <td className="px-4 py-3 text-sm text-gray-600 dark:text-gray-300">
                       <EventText event={tx.event} name={tx.name} />
